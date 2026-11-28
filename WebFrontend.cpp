@@ -514,6 +514,32 @@ String WebFrontend::SavePartial(std::initializer_list<String> keys) {
   return result;
 }
 
+// password field without the stored value: the password does not go to the browser.
+// Empty field = unchanged, checkbox <name>Clear removes it.
+static String pwInput(Settings *settings, const char *name, int size, int maxlen, const char *placeholder) {
+  bool isSet = settings->Get(name, "").length() > 0;
+  String s = F("<input type='password' name='");
+  s += name;
+  s += F("' size='"); s += size;
+  s += F("' maxlength='"); s += maxlen;
+  s += F("' autocomplete='new-password' value='' placeholder='");
+  s += isSet ? String(F("gespeichert (leer = unveraendert)")) : String(placeholder);
+  s += F("'>");
+  return s;
+}
+
+static String pwClearBox(Settings *settings, const char *name) {
+  if (settings->Get(name, "").length() == 0) return String();
+  String s = F("<label style='display:inline;font-size:.8rem;margin-left:6px'><input type='checkbox' name='");
+  s += name;
+  s += F("Clear' value='1'> entfernen</label>");
+  return s;
+}
+
+static bool IsPasswordKey(const String &key) {
+  return key == "ctPASS" || key == "ctPASS2" || key == "mqttPass" || key == "frontPass";
+}
+
 String WebFrontend::SaveSelectedKeys(const char** keys, byte count, bool reboot) {
   Settings *existing = new Settings();
   existing->Read(m_logger);
@@ -551,32 +577,6 @@ String WebFrontend::SaveSelectedKeys(const char** keys, byte count, bool reboot)
   String result = merged->Write();
   delete merged;
   return result;
-}
-
-// password field without the stored value: the password does not go to the browser.
-// Empty field = unchanged, checkbox <name>Clear removes it.
-static String pwInput(Settings *settings, const char *name, int size, int maxlen, const char *placeholder) {
-  bool isSet = settings->Get(name, "").length() > 0;
-  String s = F("<input type='password' name='");
-  s += name;
-  s += F("' size='"); s += size;
-  s += F("' maxlength='"); s += maxlen;
-  s += F("' autocomplete='new-password' value='' placeholder='");
-  s += isSet ? String(F("gespeichert (leer = unveraendert)")) : String(placeholder);
-  s += F("'>");
-  return s;
-}
-
-static String pwClearBox(Settings *settings, const char *name) {
-  if (settings->Get(name, "").length() == 0) return String();
-  String s = F("<label style='display:inline;font-size:.8rem;margin-left:6px'><input type='checkbox' name='");
-  s += name;
-  s += F("Clear' value='1'> entfernen</label>");
-  return s;
-}
-
-static bool IsPasswordKey(const String &key) {
-  return key == "ctPASS" || key == "ctPASS2" || key == "mqttPass" || key == "frontPass";
 }
 
 static String pwToggleBtn(const char* fieldName) {
