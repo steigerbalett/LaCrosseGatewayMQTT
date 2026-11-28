@@ -39,7 +39,7 @@ bool Nextion::Begin(ESP8266WebServer *webServer, ESP8266SoftSerial *softSerial, 
       Log("Start receiving '", false);
       Log(upload.filename, false);
       Log("'");
-      String path = "/" + upload.filename;
+      String path = "/nextion.tft";               // fixed name: the client's file name is not used as path
       LittleFS.begin();
       m_uploadFile = LittleFS.open(path, "w");
     }

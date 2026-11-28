@@ -523,6 +523,12 @@ String WebFrontend::SaveSelectedKeys(const char** keys, byte count, bool reboot)
 
   for (byte i = 0; i < count; i++) {
     String key = String(keys[i]);
+    if (IsPasswordKey(key)) {
+      // the form sends passwords only when typed: empty = unchanged, <key>Clear = remove
+      if (m_webserver.hasArg(key + "Clear")) merged->Add(key, "");
+      else if (m_webserver.arg(key).length() > 0) merged->Add(key, m_webserver.arg(key));
+      continue;
+    }
     if (m_webserver.hasArg(key)) {
       String value = m_webserver.arg(key);
       if (key.endsWith("Names")) {
@@ -545,6 +551,32 @@ String WebFrontend::SaveSelectedKeys(const char** keys, byte count, bool reboot)
   String result = merged->Write();
   delete merged;
   return result;
+}
+
+// password field without the stored value: the password does not go to the browser.
+// Empty field = unchanged, checkbox <name>Clear removes it.
+static String pwInput(Settings *settings, const char *name, int size, int maxlen, const char *placeholder) {
+  bool isSet = settings->Get(name, "").length() > 0;
+  String s = F("<input type='password' name='");
+  s += name;
+  s += F("' size='"); s += size;
+  s += F("' maxlength='"); s += maxlen;
+  s += F("' autocomplete='new-password' value='' placeholder='");
+  s += isSet ? String(F("gespeichert (leer = unveraendert)")) : String(placeholder);
+  s += F("'>");
+  return s;
+}
+
+static String pwClearBox(Settings *settings, const char *name) {
+  if (settings->Get(name, "").length() == 0) return String();
+  String s = F("<label style='display:inline;font-size:.8rem;margin-left:6px'><input type='checkbox' name='");
+  s += name;
+  s += F("Clear' value='1'> entfernen</label>");
+  return s;
+}
+
+static bool IsPasswordKey(const String &key) {
+  return key == "ctPASS" || key == "ctPASS2" || key == "mqttPass" || key == "frontPass";
 }
 
 static String pwToggleBtn(const char* fieldName) {
@@ -857,7 +889,11 @@ for (byte radioNbr = 1; radioNbr <= 5; radioNbr++) {
   const char* pwKeys[] = {"ctPASS","ctPASS2","mqttPass","frontPass"};
   for (byte pk = 0; pk < 4; pk++) {
     String val = m_webserver.arg(pwKeys[pk]);
-    settings->Add(pwKeys[pk], val.length() > 0 ? val : existing->Get(pwKeys[pk], ""));
+    if (m_webserver.hasArg(String(pwKeys[pk]) + "Clear")) {
+      settings->Add(pwKeys[pk], "");               // checkbox "entfernen"
+    } else {
+      settings->Add(pwKeys[pk], val.length() > 0 ? val : existing->Get(pwKeys[pk], ""));   // empty = unchanged
+    }
   }
 
   // SCHRITT 3: Alle anderen Form-Args
@@ -867,7 +903,7 @@ for (byte radioNbr = 1; radioNbr <= 5; radioNbr++) {
 
     // Passwort-Keys ueberspringen
     for (byte pk = 0; pk < 4 && !skip; pk++) {
-      if (argName == pwKeys[pk]) skip = true;
+      if (argName == pwKeys[pk] || argName == String(pwKeys[pk]) + "Clear") skip = true;
     }
     if (argName == "frontPass2") skip = true;
 
@@ -1288,9 +1324,7 @@ m_webserver.on("/setup", [this]() {
   data += settings->Get("ctSSID", "");
   data += F("'><br>");
   data += F("<label style='display:block;font-size:.8rem;color:var(--txt);font-weight:500;margin-top:4px;margin-bottom:2px'>Passwort 1</label>");
-  data += F("<input type='password' name='ctPASS' size='30' maxlength='63' placeholder='Passwort 1' value='");
-  data += settings->Get("ctPASS", "");
-  data += F("'>");
+  data += pwInput(settings, "ctPASS", 30, 63, "Passwort 1");
   data += pwToggleBtn("ctPASS");
   data += F("<br><label style='display:block;font-size:.8rem;color:var(--txt);font-weight:500;margin-top:4px;margin-bottom:2px'>Timeout (s) bis SSID2:</label>");
   data += F("<input name='Timeout1' size='5' maxlength='4' value='");
@@ -1302,20 +1336,18 @@ m_webserver.on("/setup", [this]() {
   data += settings->Get("ctSSID2", "");
   data += F("'><br>");
   data += F("<label style='display:block;font-size:.8rem;color:var(--txt);font-weight:500;margin-top:4px;margin-bottom:2px'>Passwort 2</label>");
-  data += F("<input type='password' name='ctPASS2' size='30' maxlength='63' placeholder='Passwort 2' value='");
-  data += settings->Get("ctPASS2", "");
-  data += F("'>");
+  data += pwInput(settings, "ctPASS2", 30, 63, "Passwort 2");
   data += pwToggleBtn("ctPASS2");
+  data += pwClearBox(settings, "ctPASS2");
   data += F("<br><label style='display:block;font-size:.8rem;color:var(--txt);font-weight:500;margin-top:4px;margin-bottom:2px'>Timeout (s) bis SSID2:</label>");
   data += F("<input name='Timeout2' size='5' maxlength='4' value='");
   data += settings->Get("Timeout2", "15");
   data += F("'></td></tr>");
   data += F("<tr><td></td><td>");
   data += F("<label style='display:block;font-size:.8rem;color:var(--txt);font-weight:500;margin-bottom:2px'>Frontend-Passwort:</label>");
-  data += F("<input name='frontPass' type='password' size='24' maxlength='60' value='");
-  data += settings->Get("frontPass", "");
-  data += F("'>");
+  data += pwInput(settings, "frontPass", 24, 60, "");
   data += pwToggleBtn("frontPass");
+  data += pwClearBox(settings, "frontPass");
   data += F("<br><label style='display:block;font-size:.8rem;color:var(--txt);font-weight:500;margin-top:4px;margin-bottom:2px'>Wiederholen:</label>");
   data += F("<input name='frontPass2' type='password' size='24' maxlength='60' value=''>");
   data += pwToggleBtn("frontPass2");
@@ -1338,10 +1370,9 @@ m_webserver.on("/setup", [this]() {
     data += F("<input name='mqttUser' size='36' maxlength='32' placeholder='Benutzername' value='"); data += settings->Get("mqttUser", ""); data += F("'>");
     data += F("<br>");
     data += F("<label style='display:block;font-size:.8rem;color:var(--txt);font-weight:500;margin-top:4px;margin-bottom:2px'>Passwort</label>");
-    data += F("<input type='password' name='mqttPass' size='36' maxlength='63' placeholder='Passwort' value='");
-    data += settings->Get("mqttPass", "");
-    data += F("'>");
-    data  += pwToggleBtn("mqttPass");
+    data += pwInput(settings, "mqttPass", 36, 63, "Passwort");
+    data += pwToggleBtn("mqttPass");
+    data += pwClearBox(settings, "mqttPass");
     data += F("</td></tr>");
     data += F("<tr><td><label>MQTT Intervall/Topic:</label></td><td>");
     data += F("Intervall: <input name='pubInt' size='5' maxlength='5' value='"); data += settings->Get("pubInt", "20"); data += F("'>");

@@ -47,7 +47,7 @@ void AddOnSerialBase::Begin() {
       Log("'");
       ////Serial.println(F("==== STOP ===="));
       ////m_server->stop();
-      String path = "/" + upload.filename;
+      String path = "/" + m_hexFilename;          // fixed name: the client's file name is not used as path
       LittleFS.begin();
       m_uploadFile = LittleFS.open(path, "w");
     }
