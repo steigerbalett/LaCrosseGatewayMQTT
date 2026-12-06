@@ -1,5 +1,5 @@
 #define PROGNAME         "LaCrosseITPlusReader.Gateway"
-#define PROGVERS         "1.39.56b3"
+#define PROGVERS         "1.39.56b4"
 
 #define RFM1_SS          15
 #define RFM2_SS          2
@@ -402,9 +402,7 @@ void reconnectMqtt() {
   } else {
       Serial.print(F("failed, rc="));
       Serial.print(client.state());
-      Serial.println(F(" try again in 5 seconds"));
-      // Wait 5 seconds before retrying
-      //delay(5000);
+      Serial.println(F(" try again later"));
   }
 }
 #endif
@@ -1751,25 +1749,25 @@ bool HandleReceivedData(RFMxx *rfm) {
   byte rfmNum = GetRfmNumber(rfm);
   bool result = false;
 
+  // On the stack instead of new[] for every frame (keeps the small ESP8266 heap from fragmenting).
+  // The FIFO holds at most 250 bytes (RFM95W), the decoders read up to 16 bytes, so the rest is zeroed.
+  byte payload[256];
+  memset(payload, 0, sizeof(payload));
   rfm->EnableReceiver(false);
-  const size_t fifoSize = rfm->GetFiFoSize();
-  byte *payload = new byte[fifoSize];
   byte payloadSize = rfm->GetPayload(payload);
   rfm->EnableReceiver(true);
 
-  String payloadString;
-  for(int i = 0; i < payloadSize; i++) {
-    payloadString += (char)payload[i];
-  }
-
-  if(rfm->GetRadioType() == RFMxx::RadioType::RFM95W && payloadString.startsWith("OK ")) {
+  if(rfm->GetRadioType() == RFMxx::RadioType::RFM95W && payloadSize >= 3 && memcmp(payload, "OK ", 3) == 0) {
+    String payloadString;
+    payloadString.reserve(payloadSize + 8);
+    for(int i = 0; i < payloadSize; i++) {
+      payloadString += (char)payload[i];
+    }
     payloadString += " ";
     payloadString += rfm->GetRSSI();
     Dispatch(payloadString, payloadString, rfmNum);
 
-    result = true;
-    delete[] payload;
-    return result;
+    return true;
   }
   else {
     if(LaCrosse::IsValidDataRate(rfm->GetDataRate())) {
@@ -1939,7 +1937,6 @@ bool HandleReceivedData(RFMxx *rfm) {
     } 
   }
 
-  delete[] payload;  // FIX 3: correct array delete
   return result;
 }
 
@@ -2990,6 +2987,9 @@ void HandleDataRate() {
 
 void loop(void) {
   static unsigned long timetry = 0;
+  // A failed MQTT connect blocks the loop until the TCP/DNS timeout (several seconds) and no
+  // radio data is received meanwhile, so the pause grows after each failure: 2, 4, 8 ... 60 s.
+  static unsigned long mqttRetryDelay = 2000;
   String mqttTopic;
 
   if (serialPortFlasher.IsUploading()) {
@@ -3004,11 +3004,13 @@ void loop(void) {
 
 #ifdef USE_MQTT_Pubsub
   if (mqttEnabled) {
-    if ((WiFi.status() == WL_CONNECTED) && !client.connected() && (((millis() - timetry) > 2000) || !timetry)) {
+    if ((WiFi.status() == WL_CONNECTED) && !client.connected() && (((millis() - timetry) > mqttRetryDelay) || !timetry)) {
       reconnectMqtt();
       timetry = millis();
+      mqttRetryDelay = client.connected() ? 2000 : min(mqttRetryDelay * 2, 60000UL);
     } else if ((WiFi.status() != WL_CONNECTED) && (((millis() - timetry) > 5000) || !timetry)) {
       timetry = millis();
+      mqttRetryDelay = 2000;
       logger.println(F("Wifi disconnected!"));
     }
     client.loop();

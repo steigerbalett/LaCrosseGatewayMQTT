@@ -199,7 +199,7 @@ void Nextion::UploadeFile(File *file) {
 
     }
 
-    free(buffer);
+    delete[] buffer;
     Receive(500, 0x05);
 
   }

@@ -40,10 +40,8 @@ void Watchdog::Command(String command) {
 
 void Watchdog::Handle() {
   if(m_timeout > 0) {
-    if (millis() < m_lastTrigger) { 
-      m_lastTrigger = millis();
-    }
-    if (millis() > m_lastTrigger + m_timeout * 1000) {
+    // difference instead of m_lastTrigger + timeout: stays right when millis() wraps after 49.7 days
+    if (millis() - m_lastTrigger > (unsigned long)m_timeout * 1000UL) {
       ESP.restart();
     }
   }
