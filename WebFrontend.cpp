@@ -7,10 +7,16 @@
 #include <ESP8266httpUpdate.h>
 #include "HTML.h"
 #include "OTAUpdate.h"
+#include "FirmwareInfo.h"
 #include "Help.h"
 #include "ESP8266WiFiType.h"
 #include "ESPTools.h"
 #include <WiFiClientSecureBearSSL.h>
+#include "WebAuth.h"
+
+static WebFrontend *s_frontend = nullptr;
+
+bool WebAuthAllowed() { return s_frontend != nullptr && s_frontend->RequestAllowed(); }
 
 String WifiModeToString(WiFiMode_t mode) {
   switch (mode) {
@@ -47,19 +53,24 @@ const char LGWMQTT_CSS[] PROGMEM =
   "*{box-sizing:border-box}"
   "body{font-family:'Roboto',Arial,sans-serif;margin:0;padding:12px;"
     "background:var(--bg);color:var(--txt);line-height:1.4;transition:background .3s,color .3s}"
-  ".hdr{display:flex;justify-content:space-between;align-items:center;"
+  ".hdr{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;"
     "margin-bottom:16px;padding-bottom:8px;border-bottom:1px solid var(--div)}"
   "h1{color:var(--txt);font-size:28px;font-weight:400;margin:0}"
+  ".hdr h1{flex:1;min-width:0}"
   "h2{color:var(--txt);font-size:18px;font-weight:500;margin:16px 0 12px}"
   "h3{color:var(--txt);font-size:15px;font-weight:500;margin:16px 0 8px}"
-  ".theme-btn{background:var(--card);border:1px solid var(--div);border-radius:24px;"
-    "padding:6px 12px;cursor:pointer;display:flex;align-items:center;gap:6px;"
-    "font-size:13px;color:var(--txt);transition:all .3s}"
+  ".theme-btn{background:var(--card);border:1px solid var(--div);border-radius:50%;"
+    "width:40px;height:40px;cursor:pointer;display:flex;align-items:center;justify-content:center;"
+    "font-size:18px;color:var(--txt);transition:all .3s;flex:none}"
   ".theme-btn:hover{border-color:var(--pri);background:rgba(3,169,244,.15);color:var(--txt)}"
   ".card-grid{display:grid;grid-template-columns:1fr;gap:12px;margin:12px 0}"
   ".card{background:var(--card);border-radius:8px;padding:12px;margin:0;"
     "box-shadow:0 2px 4px rgba(0,0,0,.1);transition:background .3s}"
   ".card-full{grid-column:1/-1}"
+  ".tabs{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:0 0 12px}"
+  ".tabs button{margin:0;background:var(--card);color:var(--txt);border:1px solid var(--div);text-transform:none;font-size:14px}"
+  ".tabs button.on{background:var(--pri);color:#fff;border-color:var(--pri)}"
+  ".tabs .hwall{display:inline;margin:0 0 0 8px;font-weight:400;color:var(--txt2)}"
   "nav a{display:inline-block;padding:8px 14px;text-decoration:none;"
     "color:var(--txt2);font-size:13px;border-radius:4px;margin:2px}"
   "nav a:hover{background:rgba(3,169,244,.22);color:var(--pri);font-weight:600}"
@@ -108,6 +119,10 @@ const char LGWMQTT_CSS[] PROGMEM =
   ".progress-bar-bg{width:100%;background:var(--div);border-radius:4px;height:22px;overflow:hidden}"
   ".progress-bar{height:22px;background:var(--pri);border-radius:4px;"
     "transition:width .4s;text-align:center;color:#fff;font-size:12px;line-height:22px;min-width:2%}"
+  "body{max-width:1400px;margin:0 auto}"
+  ".card{overflow-x:auto}"
+  "details summary{cursor:pointer;color:var(--pri);margin:8px 0}"
+  "@media(max-width:600px){h1{font-size:22px}nav a{padding:8px 10px}}"
   "@media(min-width:768px){.card-grid{grid-template-columns:repeat(2,1fr)}}"
   "@media(min-width:1200px){.card-grid{grid-template-columns:repeat(3,1fr)}}";
 
@@ -117,11 +132,11 @@ const char LGWMQTT_JS_THEME[] PROGMEM =
     "var b=document.body,i=document.getElementById('ti'),t=document.getElementById('tt');"
     "if(b.getAttribute('data-theme')==='light'){"
       "b.setAttribute('data-theme','dark');"
-      "i.textContent='\\uD83C\\uDF19';t.textContent='Dark Mode';"
+      "i.textContent='\\uD83C\\uDF19';t.parentNode.title='Helles Design';"
       "localStorage.setItem('theme','dark');"
     "}else{"
       "b.setAttribute('data-theme','light');"
-      "i.textContent='\\u2600\\uFE0F';t.textContent='Light Mode';"
+      "i.textContent='\\u2600\\uFE0F';t.parentNode.title='Dunkles Design';"
       "localStorage.setItem('theme','light');"
     "}"
   "}"
@@ -129,8 +144,8 @@ const char LGWMQTT_JS_THEME[] PROGMEM =
     "var s=localStorage.getItem('theme')||'dark';"
     "var i=document.getElementById('ti'),t=document.getElementById('tt');"
     "document.body.setAttribute('data-theme',s);"
-    "if(s==='light'){i.textContent='\\u2600\\uFE0F';t.textContent='Light Mode';}"
-    "else{i.textContent='\\uD83C\\uDF19';t.textContent='Dark Mode';}"
+    "if(s==='light'){i.textContent='\\u2600\\uFE0F';t.parentNode.title='Dunkles Design';}"
+    "else{i.textContent='\\uD83C\\uDF19';t.parentNode.title='Helles Design';}"
   "});"
   "</script>";
 
@@ -239,19 +254,45 @@ void WebFrontend::SetCommandCallback(WFCommandCallbackType callback)   { m_comma
 void WebFrontend::SetHardwareCallback(WFHardwareCallbackType callback) { m_hardwareCallback = callback; }
 void WebFrontend::SetPassword(String password) { m_password = password; }
 
+// session token: 128 bit from the hardware random generator, new at every boot and logout,
+// so a cookie cannot be guessed and an old cookie does not work any more
+void WebFrontend::NewSession() {
+  char buf[33];
+  for (byte i = 0; i < 4; i++) snprintf_P(buf + i * 8, 9, PSTR("%08x"), ESP.random());
+  m_session = buf;
+}
+
+bool WebFrontend::HasSession() {
+  if (m_password.length() == 0) return true;
+  if (!m_webserver.hasHeader("Cookie")) return false;
+  String cookie = m_webserver.header("Cookie");
+  String wanted = String(F("LGWSID=")) + m_session;
+  int pos = cookie.indexOf(wanted);
+  if (pos < 0) return false;
+  if (pos > 0 && cookie[pos - 1] != ' ' && cookie[pos - 1] != ';') return false;
+  int after = pos + wanted.length();
+  return after == (int)cookie.length() || cookie[after] == ';';
+}
+
+// requests from a foreign web page (cross-site form or fetch) carry an Origin header with another host:
+// they are refused, so a web page in the browser cannot flash firmware or change the settings (CSRF)
+bool WebFrontend::SameOrigin() {
+  if (!m_webserver.hasHeader("Origin")) return true;
+  String origin = m_webserver.header("Origin");
+  return origin.length() == 0 || origin.equalsIgnoreCase(String(F("http://")) + m_webserver.hostHeader());
+}
+
+bool WebFrontend::RequestAllowed() { return SameOrigin() && HasSession(); }
+
 bool WebFrontend::IsAuthentified() {
-  bool result = false;
-  if (m_password.length() > 0) {
-    if (m_webserver.hasHeader("Cookie")) {
-      String cookie = m_webserver.header("Cookie");
-      if (cookie.indexOf("ESPSESSIONID=1") != -1) result = true;
-    }
-    if (!result) {
-      String header = "HTTP/1.1 301 OK\r\nLocation: /login\r\nCache-Control: no-cache\r\n\r\n";
-      m_webserver.sendContent(header);
-    }
-  } else { result = true; }
-  return result;
+  if (!SameOrigin()) {
+    m_webserver.send(403, "text/plain", "Forbidden");
+    return false;
+  }
+  if (HasSession()) return true;
+  String header = "HTTP/1.1 301 OK\r\nLocation: /login\r\nCache-Control: no-cache\r\n\r\n";
+  m_webserver.sendContent(header);
+  return false;
 }
 
 String GetOption(String option, String defaultValue) {
@@ -262,6 +303,45 @@ String GetOption(String option, String defaultValue) {
   result += F("</option>");
   return result;
 }
+
+// G2/G3: the setup page as tabs, cards of hardware not found at boot hidden (switch "Alle anzeigen")
+static const char SETUP_TABS[] PROGMEM =
+  "<div class='tabs' id='tabs'>"
+  "<button type='button' data-t='net'>&#127760; Netzwerk</button>"
+  "<button type='button' data-t='radio'>&#128225; Funk</button>"
+  "<button type='button' data-t='dev'>&#128296; Ger&auml;te</button>"
+  "<button type='button' data-t='exp'>&#9881;&#65039; Erweitert</button>"
+  "<label class='hwall'><input type='checkbox' id='hwall'> Nicht erkannte Hardware zeigen</label></div>"
+  "<p class='info' id='tabempty' style='display:none'>Hier wurde beim Start keine Hardware erkannt. "
+  "&bdquo;Nicht erkannte Hardware zeigen&ldquo; blendet die Einstellungen trotzdem ein.</p>";
+String WebFrontend::Hw(uint8_t bit) {
+  return (m_hw & (1 << bit)) ? String() : String(F(" data-hw='0'"));
+}
+
+static const char SETUP_TABS_JS[] PROGMEM =
+  "<script>(function(){var t='net',a=false;try{t=sessionStorage.getItem('lgwTab')||t;}catch(e){}"
+  "var tb=document.getElementById('tabs');"
+  "function show(){document.querySelectorAll('[data-tab]').forEach(function(f){f.style.display=f.dataset.tab==t&&(a||f.dataset.hw!='0')?'':'none';});"
+  "document.querySelectorAll('div[data-hw]').forEach(function(d){d.style.display=a?'':'none';});"
+  "tb.querySelectorAll('button').forEach(function(b){b.className=b.dataset.t==t?'on':'';});"
+  "document.getElementById('tabempty').style.display=document.querySelector('[data-tab=\\''+t+'\\']:not([style*=none])')?'none':'';}"
+  "tb.addEventListener('click',function(e){var b=e.target.closest('button');if(!b)return;t=b.dataset.t;try{sessionStorage.setItem('lgwTab',t);}catch(x){}show();});"
+  "document.getElementById('hwall').addEventListener('change',function(){a=this.checked;show();});show();"
+  // G12: link every label to the field next to it (tap on the text puts the cursor in the field)
+  "var k=0;document.querySelectorAll('label:not([for])').forEach(function(l){if(l.querySelector('input,select,textarea'))return;"
+  "var td=l.closest('td'),c=td&&td.nextElementSibling?td.nextElementSibling.querySelector('input,select,textarea'):null;"
+  "if(!c){c=l.nextElementSibling;if(c&&!/^(INPUT|SELECT|TEXTAREA)$/.test(c.tagName))c=null;}"
+  "if(c){if(!c.id)c.id='f'+(k++);l.htmlFor=c.id;}});"
+  // the rest: checkbox + text after it becomes one label, other fields get the text before them as name
+  "document.querySelectorAll('input:not([type=hidden]):not([type=submit]),select').forEach(function(c){if(c.labels&&c.labels.length||c.getAttribute('aria-label'))return;"
+  "if(c.type=='checkbox'||c.type=='radio'){var n=c.nextSibling;if(n&&n.nodeType==3&&n.textContent.trim()){var l=document.createElement('label');c.parentNode.insertBefore(l,c);l.appendChild(c);l.appendChild(n);}return;}"
+  "var p=c.previousSibling,t='';while(p&&!t){t=(p.textContent||'').trim();p=p.previousSibling;}"
+  "if(!t){var r=c.closest('tr');t=r&&r.cells[0]?r.cells[0].textContent.trim():'';}"
+  "if(t)c.setAttribute('aria-label',t.replace(/:$/,''));});"
+  // X2: warn when leaving with unsaved changes
+  "var d=0;document.querySelectorAll('form').forEach(function(f){f.addEventListener('input',function(){d=1;});f.addEventListener('submit',function(){d=0;});});"
+  "window.addEventListener('beforeunload',function(e){if(d){e.preventDefault();e.returnValue='';}});"
+  "})();</script>";
 
 // ===========================================================================
 // BuildRadioCard() - Datenrate nur per Checkbox
@@ -288,7 +368,9 @@ String WebFrontend::BuildRadioCard(Settings *settings, byte radioNbr) {
   String result;
   result.reserve(1800);
 
-  result += F("<div class='card' style='margin-bottom:12px'>");
+  result += F("<div class='card' style='margin-bottom:12px'");
+  if (radioNbr > 1) result += Hw(HW_RADIO1 + radioNbr - 1);   // radio 1 always, also when none was found
+  result += F(">");
   result += F("<h2>&#128225; Radio #"); result += String(radioNbr); result += F("</h2>");
   result += F("<table>");
 
@@ -401,12 +483,14 @@ String WebFrontend::BuildRadioCard(Settings *settings, byte radioNbr) {
 }
 
 // ===================================================
-String WebFrontend::GetTop() {
+String WebFrontend::GetTop(const char *page) {
   String result;
   result += F("<!DOCTYPE HTML><html lang='de'>");
   result += F("<meta charset='utf-8'/>");
   result += F("<meta name='viewport' content='width=device-width,initial-scale=1'>");
-  result += F("<head><title>"); result += GetDisplayName(); result += F("</title>");
+  result += F("<head><title>");
+  if (page) { result += page; result += F(" &ndash; "); }
+  result += m_stateManager->GetHostname(); result += F("</title>");
   result += FPSTR(LGWMQTT_FAVICON);
   // CSS as its own file: copying 4.5 KB into every page needs a large free heap block,
   // without it the String concatenation silently drops the CSS
@@ -415,27 +499,25 @@ String WebFrontend::GetTop() {
   result += F("</head><body>");
   result += F("<div class='hdr'>");
   result += F("<a href='/'><h1>&#127777; LaCrosseGateway</a>");
-  result += F("<span style='font-size:14px;font-weight:400;margin-left:12px;color:var(--txt2)'>V");
+  result += F("<span translate='no' style='font-size:14px;font-weight:400;margin-left:12px;color:var(--txt2)'>V");
   result += m_stateManager->GetVersion();
   result += F(" &mdash; "); result += GetDisplayName(); result += F("</span></h1>");
-  result += F("<div class='theme-btn' onclick='toggleTheme()'>");
-  result += F("<span id='ti'>&#127769;</span><span id='tt'>Dark Mode</span></div></div>");
+  result += F("<div class='theme-btn' role='button' title='Helles Design' onclick='toggleTheme()'>");
+  result += F("<span id='ti'>&#127769;</span><span id='tt'></span></div></div>");
   return result;
 }
 
 String WebFrontend::GetNavigation() {
   String result = F("<nav style='margin-bottom:16px;padding-bottom:8px;border-bottom:1px solid var(--div)'>");
-  result += F("<a href='/'>&#127968; Home</a>");
-  result += F("<a href='live'>&#128200; Live</a>");
-  result += F("<a href='setup'>&#9881;&#65039; Setup</a>");
+  result += F("<a href='/'>&#128200; Live</a>");
+  result += F("<a href='setup'>&#9881;&#65039; Einstellungen</a>");
   result += F("<a href='hardware'>&#128296; Hardware</a>");
-  result += F("<a href='ota'>&#8593;&#65039; OTA-Update</a>");
-  result += F("<a href='update'>&#128190; BIN-Update</a>");
+  result += F("<a href='ota'>&#128190; Firmware</a>");
   result += F("<a href='log'>&#128196; Log</a>");
-  result += F("<a href='help'>&#10067; Help</a>");
+  result += F("<a href='help'>&#10067; Hilfe</a>");
   if (m_password.length() > 0)
-    result += F("<a href='login?DISCONNECT=YES'>&#128274; Logout</a>");
-  result += F("<a href='reset' style='color:var(--err)'>&#128260; Reboot</a>");
+    result += F("<a href='login?DISCONNECT=YES'>&#128274; Abmelden</a>");
+  result += F("<a href='reset' style='color:var(--err)' onclick=\"return confirm('Gateway jetzt neu starten? Es ist dann etwa 30 Sekunden nicht erreichbar.')\">&#128260; Neustart</a>");
   result += F("</nav>");
   return result;
 }
@@ -446,13 +528,19 @@ String WebFrontend::GetBottom() {
 
 String WebFrontend::GetRedirectToRoot(String message) {
   String result;
-  result += F("<html><head><meta http-equiv='refresh' content='5; URL=/'></head><body>");
+  result += F("<html lang='de'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+              "<meta http-equiv='refresh' content='90; URL=/'></head><body style='font-family:sans-serif;padding:16px'>");
   result += message;
-  result += F("<br><br>Reboot, please wait a moment ...</body></html>");
+  // X5: back to the start page as soon as the gateway answers again
+  result += F("<br><br>Neustart, bitte einen Moment warten ... Die Seite l&auml;dt sich selbst neu, sobald das Gateway wieder antwortet."
+              "<script>var g=0,n=0,t=setInterval(function(){n++;var c=new AbortController();setTimeout(function(){c.abort();},2500);"
+              "fetch('/',{cache:'no-store',signal:c.signal}).then(function(){if(g||n>6){clearInterval(t);location.href='/';}})"
+              ".catch(function(){g=1;});},2000);</script></body></html>");
   return result;
 }
 
 String WebFrontend::BuildHardwareRow(String text1, String text2, String text3) {
+  text2.replace(F("&nbsp;"), F(" ")); text3.replace(F("&nbsp;"), F(" "));   // let long values wrap on small screens
   return "<tr><td>" + text1 + "</td><td>" + text2 + "</td><td>" + text3 + "</td></tr>";
 }
 
@@ -482,6 +570,32 @@ String WebFrontend::SavePartial(std::initializer_list<String> keys) {
   return result;
 }
 
+// password field without the stored value: the password does not go to the browser.
+// Empty field = unchanged, checkbox <name>Clear removes it.
+static String pwInput(Settings *settings, const char *name, int size, int maxlen, const char *placeholder) {
+  bool isSet = settings->Get(name, "").length() > 0;
+  String s = F("<input type='password' name='");
+  s += name;
+  s += F("' size='"); s += size;
+  s += F("' maxlength='"); s += maxlen;
+  s += F("' autocomplete='new-password' value='' placeholder='");
+  s += isSet ? String(F("gespeichert (leer lassen = unver&auml;ndert)")) : String(placeholder);
+  s += F("'>");
+  return s;
+}
+
+static String pwClearBox(Settings *settings, const char *name) {
+  if (settings->Get(name, "").length() == 0) return String();
+  String s = F("<label style='display:inline;font-size:.8rem;margin-left:6px'><input type='checkbox' name='");
+  s += name;
+  s += F("Clear' value='1'> entfernen</label>");
+  return s;
+}
+
+static bool IsPasswordKey(const String &key) {
+  return key == "ctPASS" || key == "ctPASS2" || key == "mqttPass" || key == "frontPass";
+}
+
 String WebFrontend::SaveSelectedKeys(const char** keys, byte count, bool reboot) {
   Settings *existing = new Settings();
   existing->Read(m_logger);
@@ -491,6 +605,12 @@ String WebFrontend::SaveSelectedKeys(const char** keys, byte count, bool reboot)
 
   for (byte i = 0; i < count; i++) {
     String key = String(keys[i]);
+    if (IsPasswordKey(key)) {
+      // the form sends passwords only when typed: empty = unchanged, <key>Clear = remove
+      if (m_webserver.hasArg(key + "Clear")) merged->Add(key, "");
+      else if (m_webserver.arg(key).length() > 0) merged->Add(key, m_webserver.arg(key));
+      continue;
+    }
     if (m_webserver.hasArg(key)) {
       String value = m_webserver.arg(key);
       if (key.endsWith("Names")) {
@@ -529,19 +649,19 @@ void WebFrontend::Begin(StateManager *stateManager, Logger *logger) {
   m_stateManager = stateManager;
   m_logger = logger;
 
-  const char *headerKeys[] = { "User-Agent", "Cookie" };
+  const char *headerKeys[] = { "User-Agent", "Cookie", "Origin" };
   m_webserver.collectHeaders(headerKeys, sizeof(headerKeys) / sizeof(char*));
+  s_frontend = this;
+  NewSession();
 
   m_webserver.on("/", [this]() {
     if (IsAuthentified()) {
       // streamed in parts: one big String needs a large free heap block
       m_webserver.setContentLength(CONTENT_LENGTH_UNKNOWN);
       m_webserver.send(200, "text/html", "");
-      m_webserver.sendContent(GetTop());
+      m_webserver.sendContent(GetTop("Live"));
       m_webserver.sendContent(GetNavigation());
-      m_webserver.sendContent(F("<div class='card' style='margin-bottom:12px'>"));
-      m_webserver.sendContent(m_stateManager->GetHTML());
-      m_webserver.sendContent(F("</div>"));
+      m_webserver.sendContent_P(LIVE_PAGE_HTML);
       m_webserver.sendContent(GetBottom());
       m_webserver.sendContent("");
     }
@@ -575,7 +695,7 @@ void WebFrontend::Begin(StateManager *stateManager, Logger *logger) {
     if (IsAuthentified()) {
       m_webserver.setContentLength(CONTENT_LENGTH_UNKNOWN);
       m_webserver.send(200, "text/html", "");
-      m_webserver.sendContent(GetTop());
+      m_webserver.sendContent(GetTop("Live"));
       m_webserver.sendContent(GetNavigation());
       m_webserver.sendContent_P(LIVE_PAGE_HTML);
       m_webserver.sendContent(GetBottom());
@@ -585,7 +705,7 @@ void WebFrontend::Begin(StateManager *stateManager, Logger *logger) {
 
   m_webserver.on("/help", [this]() {
     if (IsAuthentified()) {
-      String result; result += GetTop(); result += GetNavigation();
+      String result; result += GetTop("Hilfe"); result += GetNavigation();
       result += F("<div class='card'>"); result += FPSTR(help); result += F("</div>");
       result += GetBottom(); m_webserver.send(200, "text/html", result);
     }
@@ -598,7 +718,7 @@ void WebFrontend::Begin(StateManager *stateManager, Logger *logger) {
 
   m_webserver.setContentLength(CONTENT_LENGTH_UNKNOWN);
   m_webserver.send(200, "text/html", "");
-  m_webserver.sendContent(GetTop() + GetNavigation());
+  m_webserver.sendContent(GetTop("Hardware") + GetNavigation());
 
   // Tabelle mit Kopfzeile
   String result = F("<div class='card'>"
@@ -612,7 +732,36 @@ void WebFrontend::Begin(StateManager *stateManager, Logger *logger) {
                     "<tbody>");
   m_webserver.sendContent(result);
 
-  // Zeile 1: ESP8266
+  // MCU und Flash
+  {
+    const char *board =
+#if defined(ARDUINO_ESP8266_NODEMCU_ESP12E) || defined(ARDUINO_ESP8266_NODEMCU)
+      "NodeMCU v2 (ESP-12E)";
+#elif defined(ARDUINO_ESP8266_WEMOS_D1MINI)
+      "Wemos D1 mini";
+#elif defined(ARDUINO_ESP8266_ESP12)
+      "ESP-12E";
+#else
+      "ESP8266";
+#endif
+    String mcu = esp_is_8285() ? F("ESP8285") : F("ESP8266EX");
+    mcu += F("&nbsp;@&nbsp;"); mcu += String(ESP.getCpuFreqMHz()); mcu += F("&nbsp;MHz");
+    String mcuDetails = F("Chip-ID:&nbsp;"); mcuDetails += String(ESP.getChipId(), HEX);
+    mcuDetails += F("&nbsp;Firmware&nbsp;f&uuml;r:&nbsp;"); mcuDetails += board;
+    m_webserver.sendContent(BuildHardwareRow("MCU", mcu, mcuDetails));
+
+    FlashMode_t fm = ESP.getFlashChipMode();
+    const char *modeName = fm == FM_QIO ? "QIO" : fm == FM_QOUT ? "QOUT" : fm == FM_DIO ? "DIO" : fm == FM_DOUT ? "DOUT" : "?";
+    String flash = String(ESP.getFlashChipRealSize() / 1048576.0, 1); flash += F("&nbsp;MB&nbsp;");
+    flash += modeName; flash += F("&nbsp;"); flash += String(ESP.getFlashChipSpeed() / 1000000); flash += F("&nbsp;MHz");
+    String flashDetails = F("Konfiguriert:&nbsp;"); flashDetails += String(ESP.getFlashChipSize() / 1048576.0, 1);
+    flashDetails += F("&nbsp;MB&nbsp;Sketch:&nbsp;"); flashDetails += String(ESP.getSketchSize() / 1024);
+    flashDetails += F("&nbsp;KB&nbsp;frei:&nbsp;"); flashDetails += String(ESP.getFreeSketchSpace() / 1024); flashDetails += F("&nbsp;KB");
+    if (ESP.getFlashChipRealSize() != ESP.getFlashChipSize()) flashDetails += F("&nbsp;&#9888;&nbsp;Gr&ouml;&szlig;e passt nicht");
+    m_webserver.sendContent(BuildHardwareRow("Flash", flash, flashDetails));
+  }
+
+  // ESP8266 Core
   m_webserver.sendContent(BuildHardwareRow(
     "ESP8266",
     "Core:&nbsp;" + String(ESP.getCoreVersion()) +
@@ -660,23 +809,30 @@ void WebFrontend::Begin(StateManager *stateManager, Logger *logger) {
   }
 }
 
-  m_webserver.sendContent(F("</tbody></table></div>"));
+  m_webserver.sendContent(F("</tbody></table>"));
+  // all status values as FHEM/the state XML know them, for experts
+  m_webserver.sendContent(F("<details><summary>Alle Statuswerte</summary>"));
+  m_webserver.sendContent(m_stateManager->GetHTML());
+  m_webserver.sendContent(F("</details></div>"));
   m_webserver.sendContent(GetBottom());
   m_webserver.sendContent("");
 });
 
     m_webserver.on("/ota", [this]() {
     if (!IsAuthentified()) return;
-    String result; result += GetTop(); result += GetNavigation();
+    String result; result += GetTop("Firmware"); result += GetNavigation();
     result += F("<div class='card' style='margin-bottom:12px'>");
+    result += F("<p><a href='/update'><button type='button'>&#128190; Firmware-Datei hochladen</button></a></p>");
     result += F("<h2>&#127381; Firmware-Info</h2><table>");
     result += F("<tr><td>Installierte Version:</td><td><span class='badge ok'>V");
     result += m_stateManager->GetVersion();
-    result += F("</span></td></tr></table></div>");
+    result += F("</span></td></tr>");
+    result += FirmwareInfo::BuildRows();
+    result += F("</table></div>");
 
     result += F("<div class='card' style='margin-bottom:12px'>");
     result += F("<h2>&#128190; Verf&uuml;gbare Releases</h2>");
-    result += F("<p class='info'>Lade eine .bin-Datei herunter und installiere sie &uuml;ber <a href='/update'>BIN-Update</a>.</p>");
+    result += F("<p class='info'>Lade eine .bin-Datei herunter und installiere sie &uuml;ber <a href='/update'>Firmware-Datei hochladen</a>.</p>");
     result += F("<script>"
       "function loadReleases(){"
         "var out=document.getElementById('relDiv');"
@@ -722,7 +878,7 @@ void WebFrontend::Begin(StateManager *stateManager, Logger *logger) {
     result += F("<div id='relDiv'><p class='info'>Bitte warten...</p></div></div>");
     result += F("<div class='card' style='margin-bottom:12px'>");
     result += F("<h2>&#128190; Firmware manuell flashen</h2>");
-    result += F("<p class='info'>Heruntergeladene .bin-Datei direkt flashen: <a href='/update'>&#8594; BIN-Update</a></p></div>");
+    result += F("<p class='info'>Heruntergeladene .bin-Datei direkt flashen: <a href='/update'>&#8594; Firmware-Datei hochladen</a></p></div>");
     result += GetBottom();
     m_webserver.send(200, "text/html", result);
   });
@@ -792,7 +948,11 @@ for (byte radioNbr = 1; radioNbr <= 5; radioNbr++) {
   const char* pwKeys[] = {"ctPASS","ctPASS2","mqttPass","frontPass"};
   for (byte pk = 0; pk < 4; pk++) {
     String val = m_webserver.arg(pwKeys[pk]);
-    settings->Add(pwKeys[pk], val.length() > 0 ? val : existing->Get(pwKeys[pk], ""));
+    if (m_webserver.hasArg(String(pwKeys[pk]) + "Clear")) {
+      settings->Add(pwKeys[pk], "");               // checkbox "entfernen"
+    } else {
+      settings->Add(pwKeys[pk], val.length() > 0 ? val : existing->Get(pwKeys[pk], ""));   // empty = unchanged
+    }
   }
 
   // SCHRITT 3: Alle anderen Form-Args
@@ -802,7 +962,7 @@ for (byte radioNbr = 1; radioNbr <= 5; radioNbr++) {
 
     // Passwort-Keys ueberspringen
     for (byte pk = 0; pk < 4 && !skip; pk++) {
-      if (argName == pwKeys[pk]) skip = true;
+      if (argName == pwKeys[pk] || argName == String(pwKeys[pk]) + "Clear") skip = true;
     }
     if (argName == "frontPass2") skip = true;
 
@@ -1128,6 +1288,7 @@ m_webserver.on("/save_misc", HTTP_POST, [this]() {
 
 // -- /wlan_scan  (AJAX - liefert HTML-Fragment) ------------------------------
 m_webserver.on("/wlan_scan", HTTP_GET, [this]() {
+  if (!IsAuthentified()) return;
   int n = WiFi.scanNetworks();
   String html;
 
@@ -1157,7 +1318,6 @@ m_webserver.on("/wlan_scan", HTTP_GET, [this]() {
       safeAttr.replace("'",  "&#39;");
       safeAttr.replace("<",  "&lt;");
       safeAttr.replace(">",  "&gt;");
-      safeAttr.replace("\\", "\\\\");
 
       String safeText = ssid;
       safeText.replace("&", "&amp;");
@@ -1169,12 +1329,11 @@ m_webserver.on("/wlan_scan", HTTP_GET, [this]() {
         barStr += (b < bars) ? F("&#9608;") : F("&#9617;");
       }
 
-      html += F("<li class='wifi-item' ");
-      html += F("onclick=\"document.querySelectorAll('.wifi-item').forEach(function(e){e.classList.remove('selected')});");
-      html += F("this.classList.add('selected');");
-      html += F("document.querySelector('[name=ctSSID]').value='");
+      html += F("<li class='wifi-item' data-ssid=\"");
       html += safeAttr;
-      html += F("'\">");
+      html += F("\" onclick=\"document.querySelectorAll('.wifi-item').forEach(function(e){e.classList.remove('selected')});");
+      html += F("this.classList.add('selected');");
+      html += F("document.querySelector('[name=ctSSID]').value=this.dataset.ssid\">");
 
       html += F("<span>");
       html += safeText;
@@ -1199,59 +1358,39 @@ m_webserver.on("/setup", [this]() {
   settings->Read(m_logger);
   m_webserver.setContentLength(CONTENT_LENGTH_UNKNOWN);
   m_webserver.send(200, "text/html", "");
-  m_webserver.sendContent(GetTop() + GetNavigation());
+  m_webserver.sendContent(GetTop("Einstellungen") + GetNavigation());
+  m_webserver.sendContent(FPSTR(SETUP_TABS));
 
   // -- WLAN-Karte mit WiFi-Scan --------------------------------------------
   String data;
-  data += F("<div class='card' style='margin-bottom:12px'>");
+  data += F("<div class='card' style='margin-bottom:12px' data-tab='net'>");
   data += F("<h2>&#128225; WLAN-Einstellungen</h2>");
   data += F("<div style='display:flex;align-items:center;gap:10px;margin-bottom:8px'>");
   data += F("<strong>Verf&uuml;gbare Netzwerke:</strong>");
   data += F("<button type='button' style='font-size:.82rem;padding:5px 12px;background:#eee;"
             "color:#333;border:none;border-radius:5px;cursor:pointer' "
             "onclick=\"var d=document.getElementById('scanDiv');"
-            "d.innerHTML='<p class=\\'info\\'>Scan laeuft...</p>';"
+            "d.innerHTML='<p class=\\'info\\'>Suche l&auml;uft ...</p>';"
             "fetch('/wlan_scan').then(r=>r.text()).then(h=>{d.innerHTML=h})\">"
             "&#x21BA; Netzwerke scannen</button></div>");
   data += F("<div id='scanDiv'><p class='info'>Klicke auf 'Netzwerke scannen' um verf&uuml;gbare SSIDs zu laden.</p></div>");
-  data += F("<form method='post' action='/save_wlan'>");
-  data += F("<p class='info' style='margin-bottom:8px;padding:6px 8px;background:rgba(3,169,244,.1);border-radius:4px'>"
-          "&#8505; <strong>Timeout (s)</strong> = Zeit bis zum Wechsel auf SSID2 &ndash; gilt f&uuml;r SSID&nbsp;1 und SSID&nbsp;2</p>");
+  data += F("<form method='post' action='/save_wlan' data-tab='net'>");
   data += F("<table>");
   data += F("<tr><td></td><td>");
-  data += F("<label style='display:block;font-size:.8rem;color:var(--txt);font-weight:500;margin-bottom:2px'>SSID 1</label>");
-  data += F("<input name='ctSSID' size='30' maxlength='32' placeholder='SSID 1' value='");
+  data += F("<label style='display:block;font-size:.8rem;color:var(--txt);font-weight:500;margin-bottom:2px'>WLAN-Name (SSID)</label>");
+  data += F("<input name='ctSSID' size='30' maxlength='32' placeholder='SSID' value='");
   data += settings->Get("ctSSID", "");
   data += F("'><br>");
-  data += F("<label style='display:block;font-size:.8rem;color:var(--txt);font-weight:500;margin-top:4px;margin-bottom:2px'>Passwort 1</label>");
-  data += F("<input type='password' name='ctPASS' size='30' maxlength='63' placeholder='Passwort 1' value='");
-  data += settings->Get("ctPASS", "");
-  data += F("'>");
+  data += F("<label style='display:block;font-size:.8rem;color:var(--txt);font-weight:500;margin-top:4px;margin-bottom:2px'>WLAN-Passwort</label>");
+  data += pwInput(settings, "ctPASS", 30, 63, "Passwort");
   data += pwToggleBtn("ctPASS");
-  data += F("<br><label style='display:block;font-size:.8rem;color:var(--txt);font-weight:500;margin-top:4px;margin-bottom:2px'>Timeout (s) bis SSID2:</label>");
-  data += F("<input name='Timeout1' size='5' maxlength='4' value='");
-  data += settings->Get("Timeout1", "15");
-  data += F("'></td></tr>");
-  data += F("<tr><td></td><td>");
-  data += F("<label style='display:block;font-size:.8rem;color:var(--txt);font-weight:500;margin-bottom:2px'>SSID 2</label>");
-  data += F("<input name='ctSSID2' size='30' maxlength='32' placeholder='SSID 2' value='");
-  data += settings->Get("ctSSID2", "");
-  data += F("'><br>");
-  data += F("<label style='display:block;font-size:.8rem;color:var(--txt);font-weight:500;margin-top:4px;margin-bottom:2px'>Passwort 2</label>");
-  data += F("<input type='password' name='ctPASS2' size='30' maxlength='63' placeholder='Passwort 2' value='");
-  data += settings->Get("ctPASS2", "");
-  data += F("'>");
-  data += pwToggleBtn("ctPASS2");
-  data += F("<br><label style='display:block;font-size:.8rem;color:var(--txt);font-weight:500;margin-top:4px;margin-bottom:2px'>Timeout (s) bis SSID2:</label>");
-  data += F("<input name='Timeout2' size='5' maxlength='4' value='");
-  data += settings->Get("Timeout2", "15");
-  data += F("'></td></tr>");
+  // SSID 2, its password and the two timeouts were stored but never used by the firmware: not shown any more
+  data += F("</td></tr>");
   data += F("<tr><td></td><td>");
   data += F("<label style='display:block;font-size:.8rem;color:var(--txt);font-weight:500;margin-bottom:2px'>Frontend-Passwort:</label>");
-  data += F("<input name='frontPass' type='password' size='24' maxlength='60' value='");
-  data += settings->Get("frontPass", "");
-  data += F("'>");
+  data += pwInput(settings, "frontPass", 24, 60, "");
   data += pwToggleBtn("frontPass");
+  data += pwClearBox(settings, "frontPass");
   data += F("<br><label style='display:block;font-size:.8rem;color:var(--txt);font-weight:500;margin-top:4px;margin-bottom:2px'>Wiederholen:</label>");
   data += F("<input name='frontPass2' type='password' size='24' maxlength='60' value=''>");
   data += pwToggleBtn("frontPass2");
@@ -1262,7 +1401,7 @@ m_webserver.on("/setup", [this]() {
   m_webserver.sendContent(data); data = "";
 
     // -- MQTT --
-    data += F("<form method='post' action='/save_mqtt'>");
+    data += F("<form method='post' action='/save_mqtt' data-tab='net'>");
     data += F("<div class='card' style='margin-bottom:12px'>");
     data += F("<h2>&#128225; MQTT-Einstellungen</h2><table>");
     data += F("<tr><td></td><td>");
@@ -1274,17 +1413,14 @@ m_webserver.on("/setup", [this]() {
     data += F("<input name='mqttUser' size='36' maxlength='32' placeholder='Benutzername' value='"); data += settings->Get("mqttUser", ""); data += F("'>");
     data += F("<br>");
     data += F("<label style='display:block;font-size:.8rem;color:var(--txt);font-weight:500;margin-top:4px;margin-bottom:2px'>Passwort</label>");
-    data += F("<input type='password' name='mqttPass' size='36' maxlength='63' placeholder='Passwort' value='");
-    data += settings->Get("mqttPass", "");
-    data += F("'>");
-    data  += pwToggleBtn("mqttPass");
+    data += pwInput(settings, "mqttPass", 36, 63, "Passwort");
+    data += pwToggleBtn("mqttPass");
+    data += pwClearBox(settings, "mqttPass");
     data += F("</td></tr>");
     data += F("<tr><td><label>MQTT Intervall/Topic:</label></td><td>");
-    data += F("Intervall: <input name='pubInt' size='5' maxlength='5' value='"); data += settings->Get("pubInt", "20"); data += F("'>");
+    data += F("Intervall (s): <input name='pubInt' size='5' maxlength='5' value='"); data += settings->Get("pubInt", "20"); data += F("'>");
     data += F(" Topic: <input name='topic' size='24' maxlength='63' value='"); data += settings->Get("topic", "LGW"); data += F("'>");
-    data += F(" Ext1: <input name='ext1' size='5' maxlength='4' value='"); data += settings->Get("ext1", "0"); data += F("'>");
-    data += F(" Ext2: <input name='ext2' size='5' maxlength='5' value='"); data += settings->Get("ext2", "0"); data += F("'>");
-    data += F(" Ext3: <input name='ext3' size='5' maxlength='5' value='"); data += settings->Get("ext3", "0"); data += F("'></td></tr>");
+    data += F("</td></tr>");   // Ext1..3 were stored but never used
     data += F("<tr><td><label>Home Assistant:</label></td><td>");
     data += F("<input type='checkbox' name='haDiscovery' value='true'");
     data += settings->GetBool("haDiscovery", true) ? F(" checked") : F("");
@@ -1295,11 +1431,11 @@ m_webserver.on("/setup", [this]() {
     m_webserver.sendContent(data); data = "";
 
     // -- LaCrosse --
-    data += F("<form method='post' action='/save_lacrosse'>");
+    data += F("<form method='post' action='/save_lacrosse' data-tab='radio'>");
     data += F("<div class='card' style='margin-bottom:12px'>");
     data += F("<h2>&#127777; LaCrosse-Sensoren</h2>");
     data += F("<p class='info'>Namen f&uuml;r die IDs, getrennt mit Komma, z.&nbsp;B. <code>1A=Wohnzimmer, 2B=Keller</code>. ");
-    data += F("Die Namen erscheinen in Home Assistant und auf der Live-Seite. Nach einem Batteriewechsel hat der Sensor eine neue ID.</p><table>");
+    data += F("Die Namen erscheinen in Home Assistant und auf der Live-Seite. Nach einem Batteriewechsel hat der Sensor eine neue ID. Einfacher: auf der <a href='/'>Live-Seite</a> mit &#9998; neben dem Sensor.</p><table>");
     data += F("<tr><td><label>Namen:</label></td><td>");
     data += F("<input name='lacrosseNames' size='60' maxlength='400' value='"); { String names = settings->Get("lacrosseNames", ""); names.replace("'", "&#39;"); data += names; } data += F("'></td></tr>");
     data += F("<tr><td></td><td><input type='checkbox' name='lacrosseNameTopics' value='true'");
@@ -1307,18 +1443,18 @@ m_webserver.on("/setup", [this]() {
     data += F("> Name statt ID im MQTT-Topic <span class='info'>(<code>&lt;topic&gt;/Wohnzimmer/temp</code> statt <code>&lt;topic&gt;/1A/temp</code>, Leerzeichen werden zu _)</span></td></tr>");
     data += F("<tr><td><label>Batteriewechsel:</label></td><td>");
     data += F("<input name='lacrosseMap' size='60' maxlength='120' value='"); { String map = settings->Get("lacrosseMap", ""); map.replace("'", "&#39;"); data += map; } data += F("'>");
-    data += F("<br><span class='info'>Neue ID = alte ID, z.&nbsp;B. <code>3C=1A</code>. Wird mit &bdquo;Change Battery&ldquo; auf der <a href='/live'>Live-Seite</a> automatisch eingetragen.</span></td></tr>");
+    data += F("<br><span class='info'>Neue ID = alte ID, z.&nbsp;B. <code>3C=1A</code>. Wird mit &bdquo;Batterie gewechselt&ldquo; auf der <a href='/'>Live-Seite</a> automatisch eingetragen.</span></td></tr>");
     data += F("</table>");
     data += F("<br><input type='submit' value='&#128190; LaCrosse speichern &amp; neu starten'>");
     data += F("</div></form>");
     m_webserver.sendContent(data); data = "";
 
     // -- EC3000 --
-    data += F("<form method='post' action='/save_ec3000'>");
+    data += F("<form method='post' action='/save_ec3000' data-tab='radio'>");
     data += F("<div class='card' style='margin-bottom:12px'>");
     data += F("<h2>&#128268; EC3000 Energiez&auml;hler</h2>");
     data += F("<p class='info'>Namen f&uuml;r die IDs, getrennt mit Komma, z.&nbsp;B. <code>BA3D=Waschmaschine, BF2C=Trockner</code>. ");
-    data += F("Die Namen erscheinen in Home Assistant und auf der Live-Seite.</p><table>");
+    data += F("Die Namen erscheinen in Home Assistant und auf der Live-Seite, dort gehen sie auch mit &#9998; zu &auml;ndern.</p><table>");
     data += F("<tr><td><label>Namen:</label></td><td>");
     data += F("<input name='ec3000Names' size='60' maxlength='600' value='"); { String names = settings->Get("ec3000Names", ""); names.replace("'", "&#39;"); data += names; } data += F("'></td></tr>");
     data += F("<tr><td></td><td><input type='checkbox' name='ec3000OnlyKnown' value='true'");
@@ -1333,7 +1469,7 @@ m_webserver.on("/setup", [this]() {
     m_webserver.sendContent(data); data = "";
 
     // -- Netzwerk (statisch) --
-    data += F("<form method='post' action='/save_net'>");
+    data += F("<form method='post' action='/save_net' data-tab='net'>");
     data += F("<div class='card' style='margin-bottom:12px'>");
     data += F("<h2>&#127760; Netzwerk (statisch)</h2>");
     data += F("<p class='info'>Wenn IP, Maske oder Gateway leer, wird DHCP verwendet.</p><table>");
@@ -1358,7 +1494,7 @@ m_webserver.on("/setup", [this]() {
     m_webserver.sendContent(data); data = "";
 
     // -- Interne Sensoren --
-    data += F("<form method='post' action='/save_sensors'>");
+    data += F("<form method='post' action='/save_sensors' data-tab='dev'"); data += Hw(HW_SENSORS); data += F(">");
     data += F("<div class='card' style='margin-bottom:12px'>");
     data += F("<h2>&#127909; Interne Sensoren</h2><table>");
     data += F("<tr><td><label>Sensoren:</label></td><td>");
@@ -1373,7 +1509,7 @@ m_webserver.on("/setup", [this]() {
     m_webserver.sendContent(data); data = "";
 
     // -- Ports & Serial Bridges --
-    data += F("<form method='post' action='/save_ports'>");
+    data += F("<form method='post' action='/save_ports' data-tab='net'>");
     data += F("<div class='card' style='margin-bottom:12px'>");
     data += F("<h2>&#128268; Ports &amp; Serial Bridges</h2><table>");
     data += F("<tr><td><label>Daten-Ports:</label></td><td>");
@@ -1397,7 +1533,7 @@ m_webserver.on("/setup", [this]() {
     m_webserver.sendContent(data); data = "";
 
     // -- RFM95 --
-    data += F("<form method='post' action='/save_rfm95'>");
+    data += F("<form method='post' action='/save_rfm95' data-tab='radio'"); data += Hw(HW_RFM95); data += F(">");
     data += F("<div class='card' style='margin-bottom:12px'>");
     data += F("<h2>&#128225; RFM95</h2><table><tr><td><label>RFM95:</label></td><td>");
     data += F("SF: <select name='SF95' style='width:70px'>");
@@ -1417,7 +1553,7 @@ m_webserver.on("/setup", [this]() {
     m_webserver.sendContent(data); data = "";
 
     // -- Radio #1 ... #5 --
-    data += F("<form method='post' action='/save_radios'>");
+    data += F("<form method='post' action='/save_radios' data-tab='radio'>");
     m_webserver.sendContent(data); data = "";
     for (byte radioNbr = 1; radioNbr <= 5; radioNbr++) {
       data += BuildRadioCard(settings, radioNbr);
@@ -1437,7 +1573,7 @@ m_webserver.on("/setup", [this]() {
     m_webserver.sendContent(data); data = "";
 
     // -- LGW-Betrieb --
-    data += F("<form method='post' action='/save_lgw'>");
+    data += F("<form method='post' action='/save_lgw' data-tab='radio'>");
     data += F("<div class='card' style='margin-bottom:12px'>");
     data += F("<h2>&#128268; LGW-Betrieb (RFM69 / LaCrosse)</h2>");
     data += F("<p class='info'>Diese Einstellungen entsprechen den FHEM-Attributen des LaCrosseGateway-Moduls.</p><table>");
@@ -1465,7 +1601,7 @@ m_webserver.on("/setup", [this]() {
     m_webserver.sendContent(data); data = "";
 
     // -- Sende-Verhalten --
-    data += F("<form method='post' action='/save_send'>");
+    data += F("<form method='post' action='/save_send' data-tab='radio'>");
     data += F("<div class='card' style='margin-bottom:12px'>");
     data += F("<h2>&#128228; Sende-Verhalten</h2><table>");
     data += F("<tr><td><label>SendMode:</label></td><td><select name='SendMode'>");
@@ -1484,7 +1620,7 @@ m_webserver.on("/setup", [this]() {
     m_webserver.sendContent(data); data = "";
 
     // -- Optionen --
-    data += F("<form method='post' action='/save_options'>");
+    data += F("<form method='post' action='/save_options' data-tab='exp'>");
     data += F("<div class='card' style='margin-bottom:12px'>");
     data += F("<h2>&#9881;&#65039; Optionen</h2><table><tr><td><label>Flags:</label></td><td>");
     data += F("<input name='UseWiFi' type='checkbox' value='true' "); data += settings->Get("UseWiFi", "true") == "true" ? "checked" : ""; data += F("> WiFi&nbsp;");
@@ -1498,7 +1634,7 @@ m_webserver.on("/setup", [this]() {
     m_webserver.sendContent(data); data = "";
 
     // -- Debug --
-    data += F("<form method='post' action='/save_options'>");
+    data += F("<form method='post' action='/save_options' data-tab='exp'>");
     data += F("<div class='card' style='margin-bottom:12px'>");
     data += F("<h2>&#128029; Debug</h2>");
     data += F("<table>");
@@ -1523,7 +1659,7 @@ m_webserver.on("/setup", [this]() {
     m_webserver.sendContent(data); data = "";
 
     // -- MCP23008 --
-    data += F("<form method='post' action='/save_mcp'>");
+    data += F("<form method='post' action='/save_mcp' data-tab='dev'"); data += Hw(HW_MCP); data += F(">");
     data += F("<div class='card' style='margin-bottom:12px'>");
     data += F("<h2>&#128268; MCP23008</h2><table><tr><td><label>IO-Ports:</label></td><td>");
     for (byte nbr = 0; nbr < 8; nbr++) {
@@ -1545,7 +1681,7 @@ m_webserver.on("/setup", [this]() {
     m_webserver.sendContent(data); data = "";
 
     // -- OLED --
-    data += F("<form method='post' action='/save_oled'>");
+    data += F("<form method='post' action='/save_oled' data-tab='dev'"); data += Hw(HW_OLED); data += F(">");
     data += F("<div class='card' style='margin-bottom:12px'>");
     data += F("<h2>&#128250; OLED-Display</h2><table>");
     data += F("<tr><td><label>OLED Start:</label></td><td>");
@@ -1562,7 +1698,7 @@ m_webserver.on("/setup", [this]() {
     m_webserver.sendContent(data); data = "";
 
     // -- Weitere Einstellungen --
-    data += F("<form method='post' action='/save_misc'>");
+    data += F("<form method='post' action='/save_misc' data-tab='exp'>");
     data += F("<div class='card' style='margin-bottom:12px'>");
     data += F("<h2>&#128196; Weitere Einstellungen</h2><table>");
     data += F("<tr><td><label>KV-Interval:</label></td><td>");
@@ -1578,12 +1714,14 @@ m_webserver.on("/setup", [this]() {
     data += F("</div></form>");
     m_webserver.sendContent(data); data = "";
 
+    m_webserver.sendContent(FPSTR(SETUP_TABS_JS));
     m_webserver.sendContent(GetBottom());
     m_webserver.sendContent("");
   delete settings;
   });
 
   m_webserver.on("/getLogData", [this]() {
+    if (!IsAuthentified()) return;
     String data = "";
     if (m_logger->IsEnabled()) {
       while (m_logger->Available()) data += m_logger->Pop() + "\n";
@@ -1597,7 +1735,7 @@ m_webserver.on("/setup", [this]() {
 
   m_webserver.on("/log", [this]() {
     if (IsAuthentified()) {
-      String result; result += GetTop(); result += GetNavigation();
+      String result; result += GetTop("Log"); result += GetNavigation();
       result += FPSTR(on_log); result += GetBottom();
       m_webserver.send(200, "text/html", result);
     }
@@ -1606,14 +1744,17 @@ m_webserver.on("/setup", [this]() {
   m_webserver.on("/login", [this]() {
     String msg;
     if (m_webserver.hasArg("DISCONNECT")) {
-      m_webserver.sendContent(F("HTTP/1.1 301 OK\r\nSet-Cookie: ESPSESSIONID=0\r\nLocation: /login\r\nCache-Control: no-cache\r\n\r\n"));
+      NewSession();                                  // the old cookie is no longer valid
+      m_webserver.sendContent(F("HTTP/1.1 301 OK\r\nSet-Cookie: LGWSID=; Path=/; Max-Age=0\r\nLocation: /login\r\nCache-Control: no-cache\r\n\r\n"));
       return;
     }
     if (m_webserver.hasArg("PASSWORD")) {
-      if (m_webserver.arg("PASSWORD") == m_password) {
-        m_webserver.sendContent(F("HTTP/1.1 301 OK\r\nSet-Cookie: ESPSESSIONID=1\r\nLocation: /\r\nCache-Control: no-cache\r\n\r\n"));
+      if (m_password.length() > 0 && m_webserver.arg("PASSWORD") == m_password) {
+        m_webserver.sendContent(String(F("HTTP/1.1 301 OK\r\nSet-Cookie: LGWSID=")) + m_session +
+          F("; Path=/; HttpOnly; SameSite=Strict\r\nLocation: /\r\nCache-Control: no-cache\r\n\r\n"));
         return;
       }
+      delay(500);                                    // slows down guessing the password
       msg = "Login fehlgeschlagen";
     }
     String content;
@@ -1636,8 +1777,13 @@ m_webserver.on("/setup", [this]() {
 
   m_webserver.on("/update", HTTP_GET, [this]() {
     if (IsAuthentified()) {
-      String result; result += GetTop(); result += GetNavigation();
-      result += F("<div class='card'><h2>&#128190; Firmware Update (BIN-Upload)</h2>");
+      String result; result += GetTop("Firmware"); result += GetNavigation();
+      result += F("<p><a href='/ota'>&#8592; Firmware-Info und Releases</a></p>");
+      result += F("<div class='card' style='margin-bottom:12px'><h2>&#127381; Firmware-Info</h2><table>");
+      result += F("<tr><td>Installierte Version:</td><td><span class='badge ok'>V"); result += m_stateManager->GetVersion(); result += F("</span></td></tr>");
+      result += FirmwareInfo::BuildRows();
+      result += F("</table></div>");
+      result += F("<div class='card'><h2>&#128190; Firmware-Datei hochladen</h2>");
       result += F("<p class='info'>Lade eine <code>.bin</code>-Datei vom Computer hoch.</p>");
       result += F("<form method='POST' action='/update_do' enctype='multipart/form-data' id='upform'>");
       result += F("<label>Firmware-Datei (.bin):</label>");
@@ -1654,7 +1800,7 @@ m_webserver.on("/setup", [this]() {
           ".catch(function(){if(n>0)setTimeout(function(){upWait(n-1);},2000);"
           "else upEl('uprogstat').textContent='Gateway antwortet nicht. Bitte Seite neu laden.';});}"
         "upEl('upform').addEventListener('submit',function(e){e.preventDefault();var f=upEl('upfile').files[0];"
-          "if(!f){alert('Bitte .bin auswaehlen');return;}"
+          "if(!f){alert('Bitte eine .bin-Datei ausw\\u00e4hlen');return;}"
           "f.slice(0,2).arrayBuffer().then(function(h){var b=new Uint8Array(h);"
             "if(!(b[0]==0xE9||(b[0]==0x1F&&b[1]==0x8B))){alert('Das ist keine ESP8266-Firmware (.bin oder .bin.gz).');return;}"
             "upEl('upbtn').disabled=true;upEl('uprogwrap').style.display='block';upSet(0,'Lade hoch ...');"
@@ -1673,13 +1819,16 @@ m_webserver.on("/setup", [this]() {
 
   m_webserver.on("/update_do", HTTP_POST,
     [this]() {
+      if (!RequestAllowed()) { m_webserver.send(403, "text/plain", "Nicht angemeldet"); return; }
       if (Update.hasError()) m_webserver.send(500, "text/plain", "Update fehlgeschlagen: " + String(Update.getErrorString()));
-      else { m_webserver.send(200, "text/plain", "OK"); delay(1000); ESP.restart(); }
+      else { FirmwareInfo::RecordFlash(m_uploadFileName); m_webserver.send(200, "text/plain", "OK"); delay(1000); ESP.restart(); }
     },
     [this]() {
+      if (!RequestAllowed()) return;                 // without login nothing is written to the flash
       HTTPUpload& upload = m_webserver.upload();
       if (upload.status == UPLOAD_FILE_START) {
         m_logger->println(String(F("Firmware-Update: ")) + upload.filename);
+        m_uploadFileName = upload.filename;
         uint32_t maxSketchSpace = (ESP.getFreeSketchSpace() - 0x1000) & 0xFFFFF000;
         if (!Update.begin(maxSketchSpace, U_FLASH))
           m_logger->println(String(F("Update.begin Fehler: ")) + String(Update.getErrorString()));

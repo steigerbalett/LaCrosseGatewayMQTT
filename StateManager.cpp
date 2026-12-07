@@ -142,9 +142,7 @@ void StateManager::Update() {
 
 String StateManager::GetHTML() {
   Update();
-  String result = "<style>table{border:1px solid black;border-collapse:collapse;}tr,td{padding:4px;border:1px solid; Margin:5px}</style>";
-  
-  result += F("<table>");
+  String result = F("<table>");   // styled by the page (lgw.css)
   for (uint i = 0; i < m_values.Size(); i++) {
     result += F("<tr><td>");
     result += m_values.GetKeyAt(i);
@@ -152,7 +150,7 @@ String StateManager::GetHTML() {
     result += m_values.GetValueAt(i);
     result += F("</td></tr>");
   }
-
+  result += F("</table>");
   return result;
 }
 

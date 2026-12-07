@@ -58,8 +58,8 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add version.txt
           git commit -m "chore: version.txt aktualisiert [skip ci]"
-          if [[ "${{ github.ref }}" == refs/heads/* ]]; then
-            git push origin HEAD:${{ github.ref_name }}
+          if [[ "${GITHUB_REF}" == refs/heads/* ]]; then
+            git push origin "HEAD:${GITHUB_REF_NAME}"
           else
             echo "Skipping push: triggered by tag, not a branch"
           fi
@@ -292,13 +292,13 @@ jobs:
         id: changelog
         run: |
           PREV_TAG=$(git tag --sort=-version:refname \
-            | grep -v "^${{ github.ref_name }}$" \
+            | grep -v "^${GITHUB_REF_NAME}$" \
             | grep -v "^dev-" \
             | head -n1)
           if [ -z "$PREV_TAG" ]; then
             LOG=$(git log --pretty=format:"- %s (%h)" | head -30)
           else
-            LOG=$(git log ${PREV_TAG}..${{ github.ref_name }} \
+            LOG=$(git log "${PREV_TAG}..${GITHUB_REF_NAME}" \
               --pretty=format:"- %s (%h)")
           fi
           echo "CHANGELOG<<EOF" >> $GITHUB_OUTPUT
@@ -323,7 +323,7 @@ jobs:
             ### ⚡ Flash-Befehl (per web gui)
             [https://esptool.spacehuhn.com](https://esptool.spacehuhn.com)
 
-            * Öffne [esptool.huhn.com](https://esptool.spacehuhn.com) in Chrome oder Edge
+            * Öffne [esptool.spacehuhn.com](https://esptool.spacehuhn.com) in Chrome oder Edge
             * ESP8266 per USB anschließen
             * Klicke Connect → COM-Port auswählen
             * .bin-Datei hochladen

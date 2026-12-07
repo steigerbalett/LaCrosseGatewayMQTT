@@ -1,5 +1,5 @@
 #define PROGNAME         "LaCrosseITPlusReader.Gateway"
-#define PROGVERS         "1.39.55"
+#define PROGVERS         "1.39.56"
 
 #define RFM1_SS          15
 #define RFM2_SS          2
@@ -80,6 +80,7 @@
 #include "Settings.h"
 #include "StateManager.h"
 #include "OTAUpdate.h"
+#include "FirmwareInfo.h"
 #include "OwnSensors.h"
 #include "SerialBridge.h"
 #include "SoftSerialBridge.h"
@@ -401,9 +402,7 @@ void reconnectMqtt() {
   } else {
       Serial.print(F("failed, rc="));
       Serial.print(client.state());
-      Serial.println(F(" try again in 5 seconds"));
-      // Wait 5 seconds before retrying
-      //delay(5000);
+      Serial.println(F(" try again later"));
   }
 }
 #endif
@@ -1219,6 +1218,69 @@ static void HandleBatteryChange(ESP8266WebServer *server) {
   server->send(200, "application/json", batteryChangeId >= 0 ? F("{\"ok\":true}") : F("{\"ok\":false}"));
 }
 
+// G4: name list ("1A=Wohnzimmer, 2B=Keller") with the entry of id replaced, removed when name is empty
+static String ReplaceName(const String &names, unsigned long id, const String &idText, const String &name) {
+  String result;
+  int start = 0;
+  while (start < (int)names.length()) {
+    int end = EC3000Tracker::NextNameSeparator(names, start);
+    String entry = names.substring(start, end);
+    start = end + 1;
+    entry.trim();
+    if (entry.length() == 0) continue;
+    int eq = entry.indexOf('=');
+    String idStr = eq < 0 ? entry : entry.substring(0, eq);
+    idStr.trim();
+    char *rest;
+    unsigned long entryId = strtoul(idStr.c_str(), &rest, 16);
+    if (idStr.length() > 0 && *rest == '\0' && entryId == id) continue;
+    if (result.length() > 0) result += F(", ");
+    result += entry;
+  }
+  if (name.length() > 0) {
+    if (result.length() > 0) result += F(", ");
+    result += idText + "=" + name;
+  }
+  return result;
+}
+
+// POST /api/name?type=lacrosse|ec3000&id=1A&name=Wohnzimmer: rename from the Live page, without a restart
+static void HandleNameChange(ESP8266WebServer *server) {
+  String type = server->arg("type");
+  String id = server->arg("id");
+  id.trim();
+  id.toUpperCase();
+  String name = EC3000Tracker::CleanName(server->arg("name"));
+  if (name.length() > 30) name = name.substring(0, 30);
+  bool isLaCrosse = type == "lacrosse";
+  char *rest;
+  unsigned long value = strtoul(id.c_str(), &rest, 16);
+  bool ok = id.length() > 0 && *rest == '\0' &&
+            (isLaCrosse ? value < 64 : (type == "ec3000" && value > 0 && value <= 0xFFFF));
+  if (ok) {
+    Settings *s = new Settings();
+    s->Read(&logger);
+    if (isLaCrosse) {
+      lacrosseNamesSetting = ReplaceName(lacrosseNamesSetting, value, id, name);
+      s->Add("lacrosseNames", lacrosseNamesSetting);
+      laCrosseDiscovered[value / 32] &= ~(1UL << (value % 32));   // Home Assistant gets the new name with the next frame
+    } else {
+      String names = ReplaceName(s->Get("ec3000Names", ""), value, id, name);
+      s->Add("ec3000Names", names);
+      if (ec3000Tracker != nullptr) {
+        ec3000Tracker->SetNames(names, ec3000OnlyKnownSetting);
+        ec3000Tracker->ResetDiscovery();
+      } else {
+        ec3000NamesSetting = names;
+      }
+    }
+    s->Write();
+    delete s;
+    logger.println(String(F("Name of ")) + type + " " + id + F(" set to '") + name + "'");
+  }
+  server->send(200, "application/json", ok ? F("{\"ok\":true}") : F("{\"ok\":false}"));
+}
+
 static void RecordLaCrosse(const LaCrosse::Frame &frame, byte rawId, int rssi) {
   // same ID, else a free slot, else the sensor not seen for the longest time
   LaCrosseEntry *slot = nullptr;
@@ -1750,25 +1812,25 @@ bool HandleReceivedData(RFMxx *rfm) {
   byte rfmNum = GetRfmNumber(rfm);
   bool result = false;
 
+  // On the stack instead of new[] for every frame (keeps the small ESP8266 heap from fragmenting).
+  // The FIFO holds at most 250 bytes (RFM95W), the decoders read up to 16 bytes, so the rest is zeroed.
+  byte payload[256];
+  memset(payload, 0, sizeof(payload));
   rfm->EnableReceiver(false);
-  const size_t fifoSize = rfm->GetFiFoSize();
-  byte *payload = new byte[fifoSize];
   byte payloadSize = rfm->GetPayload(payload);
   rfm->EnableReceiver(true);
 
-  String payloadString;
-  for(int i = 0; i < payloadSize; i++) {
-    payloadString += (char)payload[i];
-  }
-
-  if(rfm->GetRadioType() == RFMxx::RadioType::RFM95W && payloadString.startsWith("OK ")) {
+  if(rfm->GetRadioType() == RFMxx::RadioType::RFM95W && payloadSize >= 3 && memcmp(payload, "OK ", 3) == 0) {
+    String payloadString;
+    payloadString.reserve(payloadSize + 8);
+    for(int i = 0; i < payloadSize; i++) {
+      payloadString += (char)payload[i];
+    }
     payloadString += " ";
     payloadString += rfm->GetRSSI();
     Dispatch(payloadString, payloadString, rfmNum);
 
-    result = true;
-    delete[] payload;
-    return result;
+    return true;
   }
   else {
     if(LaCrosse::IsValidDataRate(rfm->GetDataRate())) {
@@ -1938,7 +2000,6 @@ bool HandleReceivedData(RFMxx *rfm) {
     } 
   }
 
-  delete[] payload;  // FIX 3: correct array delete
   return result;
 }
 
@@ -2108,7 +2169,11 @@ void TryConnectWIFI(String ctSSID, String ctPass, byte nbr, uint16_t timeout) {
     String opts = "";
     for (int i = 0; i < n; i++) {
       String ssid = WiFi.SSID(i);
+      ssid.replace("&", "&amp;");                   // a WiFi name is foreign text: escape it for HTML
       ssid.replace("\"", "&quot;");
+      ssid.replace("'", "&#39;");
+      ssid.replace("<", "&lt;");
+      ssid.replace(">", "&gt;");
       opts += "<option value=\"" + ssid + "\">" + ssid +
               " (" + String(WiFi.RSSI(i)) + " dBm)</option>";
     }
@@ -2748,6 +2813,17 @@ void setup(void) {
     dbgStep(7, "StartWifi() zurueckgekehrt");
 
     if (wifiConnected) {
+      frontend->SetPassword(settings.Get("frontPass", ""));
+      {                                     // setup page hides cards of hardware that was not found
+        uint16_t hw = 0;
+        for (byte i = 0; i < 5; i++) if (rfms[i]->IsConnected()) hw |= 1 << (HW_RADIO1 + i);
+        for (byte i = 0; i < 5; i++) if (rfms[i]->IsConnected() && rfms[i]->GetRadioType() == RFMxx::RFM95W) hw |= 1 << HW_RFM95;
+        if (ownSensors.HasBMP180() || ownSensors.HasBMP280() || ownSensors.HasBME280() || ownSensors.HasBME680() ||
+            ownSensors.HasDHT22() || ownSensors.HasLM75() || ownSensors.HasSHT75() || ownSensors.HasBH1750()) hw |= 1 << HW_SENSORS;
+        if (digitalPorts.IsConnected()) hw |= 1 << HW_MCP;
+        if (display.IsConnected()) hw |= 1 << HW_OLED;
+        frontend->SetHardwareMask(hw);
+      }
       frontend->Begin(&stateManager, &logger);
       frontend->SetCommandCallback([](String command) {
         HandleCommandString(command);
@@ -2773,13 +2849,18 @@ void setup(void) {
       }
 
       logger.println(F("Starting OTA"));
-      ota.Begin(frontend->WebServer());
+      ota.Begin(frontend->WebServer(), settings.Get("frontPass", ""));
       frontend->WebServer()->on("/api/data", HTTP_GET, []() {
         HandleApiData(frontend->WebServer());
       });
       frontend->WebServer()->on("/api/lacrosse/battery", HTTP_POST, []() {
         if (frontend->IsAuthentified()) {
           HandleBatteryChange(frontend->WebServer());
+        }
+      });
+      frontend->WebServer()->on("/api/name", HTTP_POST, []() {
+        if (frontend->IsAuthentified()) {
+          HandleNameChange(frontend->WebServer());
         }
       });
 
@@ -2900,6 +2981,7 @@ void setup(void) {
     Dispatch(message);
   });
 
+  FirmwareInfo::CheckAtBoot(settings, PROGVERS);
   ec3000NamesSetting = settings.Get("ec3000Names", "");
   ec3000OnlyKnownSetting = settings.GetBool("ec3000OnlyKnown", false);
   lacrosseNamesSetting = settings.Get("lacrosseNames", "");
@@ -2983,6 +3065,9 @@ void HandleDataRate() {
 
 void loop(void) {
   static unsigned long timetry = 0;
+  // A failed MQTT connect blocks the loop until the TCP/DNS timeout (several seconds) and no
+  // radio data is received meanwhile, so the pause grows after each failure: 2, 4, 8 ... 60 s.
+  static unsigned long mqttRetryDelay = 2000;
   String mqttTopic;
 
   if (serialPortFlasher.IsUploading()) {
@@ -2997,11 +3082,13 @@ void loop(void) {
 
 #ifdef USE_MQTT_Pubsub
   if (mqttEnabled) {
-    if ((WiFi.status() == WL_CONNECTED) && !client.connected() && (((millis() - timetry) > 2000) || !timetry)) {
+    if ((WiFi.status() == WL_CONNECTED) && !client.connected() && (((millis() - timetry) > mqttRetryDelay) || !timetry)) {
       reconnectMqtt();
       timetry = millis();
+      mqttRetryDelay = client.connected() ? 2000 : min(mqttRetryDelay * 2, 60000UL);
     } else if ((WiFi.status() != WL_CONNECTED) && (((millis() - timetry) > 5000) || !timetry)) {
       timetry = millis();
+      mqttRetryDelay = 2000;
       logger.println(F("Wifi disconnected!"));
     }
     client.loop();
