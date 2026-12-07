@@ -21,7 +21,7 @@ const char LIVE_PAGE_HTML[] PROGMEM = R"rawliteral(
 .lv-spark svg{width:100%;height:100%}
 .lv-stats{display:grid;grid-template-columns:repeat(3,1fr);gap:4px;font-size:12px;border-top:1px solid var(--div);padding-top:6px}
 .lv-stats span{display:block;color:var(--txt2);font-size:11px}
-.lv-ren{background:none;border:none;color:var(--txt2);padding:0 4px;margin:0;font-size:14px;text-transform:none;letter-spacing:0;cursor:pointer}
+.lv-ren{background:none;border:none;color:var(--txt2);padding:0 8px;margin:0;font-size:16px;min-width:40px;min-height:40px;text-transform:none;letter-spacing:0;cursor:pointer}
 .lv-ren:hover{background:none;box-shadow:none;color:var(--pri)}
 @media(max-width:600px){#lvLc thead{display:none}#lvLc table,#lvLc tbody,#lvLc tr,#lvLc td{display:block;width:auto}
 #lvLc tr{border:1px solid var(--div);border-radius:8px;margin-bottom:10px;padding:4px 0}

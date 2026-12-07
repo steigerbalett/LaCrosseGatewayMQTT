@@ -326,7 +326,22 @@ static const char SETUP_TABS_JS[] PROGMEM =
   "tb.querySelectorAll('button').forEach(function(b){b.className=b.dataset.t==t?'on':'';});"
   "document.getElementById('tabempty').style.display=document.querySelector('[data-tab=\\''+t+'\\']:not([style*=none])')?'none':'';}"
   "tb.addEventListener('click',function(e){var b=e.target.closest('button');if(!b)return;t=b.dataset.t;try{sessionStorage.setItem('lgwTab',t);}catch(x){}show();});"
-  "document.getElementById('hwall').addEventListener('change',function(){a=this.checked;show();});show();})();</script>";
+  "document.getElementById('hwall').addEventListener('change',function(){a=this.checked;show();});show();"
+  // G12: link every label to the field next to it (tap on the text puts the cursor in the field)
+  "var k=0;document.querySelectorAll('label:not([for])').forEach(function(l){if(l.querySelector('input,select,textarea'))return;"
+  "var td=l.closest('td'),c=td&&td.nextElementSibling?td.nextElementSibling.querySelector('input,select,textarea'):null;"
+  "if(!c){c=l.nextElementSibling;if(c&&!/^(INPUT|SELECT|TEXTAREA)$/.test(c.tagName))c=null;}"
+  "if(c){if(!c.id)c.id='f'+(k++);l.htmlFor=c.id;}});"
+  // the rest: checkbox + text after it becomes one label, other fields get the text before them as name
+  "document.querySelectorAll('input:not([type=hidden]):not([type=submit]),select').forEach(function(c){if(c.labels&&c.labels.length||c.getAttribute('aria-label'))return;"
+  "if(c.type=='checkbox'||c.type=='radio'){var n=c.nextSibling;if(n&&n.nodeType==3&&n.textContent.trim()){var l=document.createElement('label');c.parentNode.insertBefore(l,c);l.appendChild(c);l.appendChild(n);}return;}"
+  "var p=c.previousSibling,t='';while(p&&!t){t=(p.textContent||'').trim();p=p.previousSibling;}"
+  "if(!t){var r=c.closest('tr');t=r&&r.cells[0]?r.cells[0].textContent.trim():'';}"
+  "if(t)c.setAttribute('aria-label',t.replace(/:$/,''));});"
+  // X2: warn when leaving with unsaved changes
+  "var d=0;document.querySelectorAll('form').forEach(function(f){f.addEventListener('input',function(){d=1;});f.addEventListener('submit',function(){d=0;});});"
+  "window.addEventListener('beforeunload',function(e){if(d){e.preventDefault();e.returnValue='';}});"
+  "})();</script>";
 
 // ===========================================================================
 // BuildRadioCard() - Datenrate nur per Checkbox
@@ -513,9 +528,14 @@ String WebFrontend::GetBottom() {
 
 String WebFrontend::GetRedirectToRoot(String message) {
   String result;
-  result += F("<html><head><meta http-equiv='refresh' content='5; URL=/'></head><body>");
+  result += F("<html lang='de'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+              "<meta http-equiv='refresh' content='90; URL=/'></head><body style='font-family:sans-serif;padding:16px'>");
   result += message;
-  result += F("<br><br>Neustart, bitte einen Moment warten ...</body></html>");
+  // X5: back to the start page as soon as the gateway answers again
+  result += F("<br><br>Neustart, bitte einen Moment warten ... Die Seite l&auml;dt sich selbst neu, sobald das Gateway wieder antwortet."
+              "<script>var g=0,n=0,t=setInterval(function(){n++;var c=new AbortController();setTimeout(function(){c.abort();},2500);"
+              "fetch('/',{cache:'no-store',signal:c.signal}).then(function(){if(g||n>6){clearInterval(t);location.href='/';}})"
+              ".catch(function(){g=1;});},2000);</script></body></html>");
   return result;
 }
 

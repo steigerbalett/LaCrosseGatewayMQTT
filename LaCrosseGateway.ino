@@ -1,5 +1,5 @@
 #define PROGNAME         "LaCrosseITPlusReader.Gateway"
-#define PROGVERS         "1.39.56b6"
+#define PROGVERS         "1.39.56b7"
 
 #define RFM1_SS          15
 #define RFM2_SS          2
