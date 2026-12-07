@@ -41,7 +41,7 @@ private:
   void NewSession();
   bool HasSession();
   bool SameOrigin();
-  String GetTop();
+  String GetTop(const char *page = nullptr);
   String GetNavigation();
   String GetBottom();
   String GetDisplayName();
