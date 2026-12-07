@@ -67,6 +67,10 @@ const char LGWMQTT_CSS[] PROGMEM =
   ".card{background:var(--card);border-radius:8px;padding:12px;margin:0;"
     "box-shadow:0 2px 4px rgba(0,0,0,.1);transition:background .3s}"
   ".card-full{grid-column:1/-1}"
+  ".tabs{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:0 0 12px}"
+  ".tabs button{margin:0;background:var(--card);color:var(--txt);border:1px solid var(--div);text-transform:none;font-size:14px}"
+  ".tabs button.on{background:var(--pri);color:#fff;border-color:var(--pri)}"
+  ".tabs .hwall{display:inline;margin:0 0 0 8px;font-weight:400;color:var(--txt2)}"
   "nav a{display:inline-block;padding:8px 14px;text-decoration:none;"
     "color:var(--txt2);font-size:13px;border-radius:4px;margin:2px}"
   "nav a:hover{background:rgba(3,169,244,.22);color:var(--pri);font-weight:600}"
@@ -300,6 +304,30 @@ String GetOption(String option, String defaultValue) {
   return result;
 }
 
+// G2/G3: the setup page as tabs, cards of hardware not found at boot hidden (switch "Alle anzeigen")
+static const char SETUP_TABS[] PROGMEM =
+  "<div class='tabs' id='tabs'>"
+  "<button type='button' data-t='net'>&#127760; Netzwerk</button>"
+  "<button type='button' data-t='radio'>&#128225; Funk</button>"
+  "<button type='button' data-t='dev'>&#128296; Ger&auml;te</button>"
+  "<button type='button' data-t='exp'>&#9881;&#65039; Erweitert</button>"
+  "<label class='hwall'><input type='checkbox' id='hwall'> Nicht erkannte Hardware zeigen</label></div>"
+  "<p class='info' id='tabempty' style='display:none'>Hier wurde beim Start keine Hardware erkannt. "
+  "&bdquo;Nicht erkannte Hardware zeigen&ldquo; blendet die Einstellungen trotzdem ein.</p>";
+String WebFrontend::Hw(uint8_t bit) {
+  return (m_hw & (1 << bit)) ? String() : String(F(" data-hw='0'"));
+}
+
+static const char SETUP_TABS_JS[] PROGMEM =
+  "<script>(function(){var t='net',a=false;try{t=sessionStorage.getItem('lgwTab')||t;}catch(e){}"
+  "var tb=document.getElementById('tabs');"
+  "function show(){document.querySelectorAll('[data-tab]').forEach(function(f){f.style.display=f.dataset.tab==t&&(a||f.dataset.hw!='0')?'':'none';});"
+  "document.querySelectorAll('div[data-hw]').forEach(function(d){d.style.display=a?'':'none';});"
+  "tb.querySelectorAll('button').forEach(function(b){b.className=b.dataset.t==t?'on':'';});"
+  "document.getElementById('tabempty').style.display=document.querySelector('[data-tab=\\''+t+'\\']:not([style*=none])')?'none':'';}"
+  "tb.addEventListener('click',function(e){var b=e.target.closest('button');if(!b)return;t=b.dataset.t;try{sessionStorage.setItem('lgwTab',t);}catch(x){}show();});"
+  "document.getElementById('hwall').addEventListener('change',function(){a=this.checked;show();});show();})();</script>";
+
 // ===========================================================================
 // BuildRadioCard() - Datenrate nur per Checkbox
 // - Eine Checkbox aktiv   -> fixe Datenrate, Toggle-Zeile ausgeblendet
@@ -325,7 +353,9 @@ String WebFrontend::BuildRadioCard(Settings *settings, byte radioNbr) {
   String result;
   result.reserve(1800);
 
-  result += F("<div class='card' style='margin-bottom:12px'>");
+  result += F("<div class='card' style='margin-bottom:12px'");
+  if (radioNbr > 1) result += Hw(HW_RADIO1 + radioNbr - 1);   // radio 1 always, also when none was found
+  result += F(">");
   result += F("<h2>&#128225; Radio #"); result += String(radioNbr); result += F("</h2>");
   result += F("<table>");
 
@@ -454,7 +484,7 @@ String WebFrontend::GetTop(const char *page) {
   result += F("</head><body>");
   result += F("<div class='hdr'>");
   result += F("<a href='/'><h1>&#127777; LaCrosseGateway</a>");
-  result += F("<span style='font-size:14px;font-weight:400;margin-left:12px;color:var(--txt2)'>V");
+  result += F("<span translate='no' style='font-size:14px;font-weight:400;margin-left:12px;color:var(--txt2)'>V");
   result += m_stateManager->GetVersion();
   result += F(" &mdash; "); result += GetDisplayName(); result += F("</span></h1>");
   result += F("<div class='theme-btn' role='button' title='Helles Design' onclick='toggleTheme()'>");
@@ -1309,10 +1339,11 @@ m_webserver.on("/setup", [this]() {
   m_webserver.setContentLength(CONTENT_LENGTH_UNKNOWN);
   m_webserver.send(200, "text/html", "");
   m_webserver.sendContent(GetTop("Einstellungen") + GetNavigation());
+  m_webserver.sendContent(FPSTR(SETUP_TABS));
 
   // -- WLAN-Karte mit WiFi-Scan --------------------------------------------
   String data;
-  data += F("<div class='card' style='margin-bottom:12px'>");
+  data += F("<div class='card' style='margin-bottom:12px' data-tab='net'>");
   data += F("<h2>&#128225; WLAN-Einstellungen</h2>");
   data += F("<div style='display:flex;align-items:center;gap:10px;margin-bottom:8px'>");
   data += F("<strong>Verf&uuml;gbare Netzwerke:</strong>");
@@ -1323,7 +1354,7 @@ m_webserver.on("/setup", [this]() {
             "fetch('/wlan_scan').then(r=>r.text()).then(h=>{d.innerHTML=h})\">"
             "&#x21BA; Netzwerke scannen</button></div>");
   data += F("<div id='scanDiv'><p class='info'>Klicke auf 'Netzwerke scannen' um verf&uuml;gbare SSIDs zu laden.</p></div>");
-  data += F("<form method='post' action='/save_wlan'>");
+  data += F("<form method='post' action='/save_wlan' data-tab='net'>");
   data += F("<table>");
   data += F("<tr><td></td><td>");
   data += F("<label style='display:block;font-size:.8rem;color:var(--txt);font-weight:500;margin-bottom:2px'>WLAN-Name (SSID)</label>");
@@ -1350,7 +1381,7 @@ m_webserver.on("/setup", [this]() {
   m_webserver.sendContent(data); data = "";
 
     // -- MQTT --
-    data += F("<form method='post' action='/save_mqtt'>");
+    data += F("<form method='post' action='/save_mqtt' data-tab='net'>");
     data += F("<div class='card' style='margin-bottom:12px'>");
     data += F("<h2>&#128225; MQTT-Einstellungen</h2><table>");
     data += F("<tr><td></td><td>");
@@ -1380,11 +1411,11 @@ m_webserver.on("/setup", [this]() {
     m_webserver.sendContent(data); data = "";
 
     // -- LaCrosse --
-    data += F("<form method='post' action='/save_lacrosse'>");
+    data += F("<form method='post' action='/save_lacrosse' data-tab='radio'>");
     data += F("<div class='card' style='margin-bottom:12px'>");
     data += F("<h2>&#127777; LaCrosse-Sensoren</h2>");
     data += F("<p class='info'>Namen f&uuml;r die IDs, getrennt mit Komma, z.&nbsp;B. <code>1A=Wohnzimmer, 2B=Keller</code>. ");
-    data += F("Die Namen erscheinen in Home Assistant und auf der Live-Seite. Nach einem Batteriewechsel hat der Sensor eine neue ID.</p><table>");
+    data += F("Die Namen erscheinen in Home Assistant und auf der Live-Seite. Nach einem Batteriewechsel hat der Sensor eine neue ID. Einfacher: auf der <a href='/'>Live-Seite</a> mit &#9998; neben dem Sensor.</p><table>");
     data += F("<tr><td><label>Namen:</label></td><td>");
     data += F("<input name='lacrosseNames' size='60' maxlength='400' value='"); { String names = settings->Get("lacrosseNames", ""); names.replace("'", "&#39;"); data += names; } data += F("'></td></tr>");
     data += F("<tr><td></td><td><input type='checkbox' name='lacrosseNameTopics' value='true'");
@@ -1399,11 +1430,11 @@ m_webserver.on("/setup", [this]() {
     m_webserver.sendContent(data); data = "";
 
     // -- EC3000 --
-    data += F("<form method='post' action='/save_ec3000'>");
+    data += F("<form method='post' action='/save_ec3000' data-tab='radio'>");
     data += F("<div class='card' style='margin-bottom:12px'>");
     data += F("<h2>&#128268; EC3000 Energiez&auml;hler</h2>");
     data += F("<p class='info'>Namen f&uuml;r die IDs, getrennt mit Komma, z.&nbsp;B. <code>BA3D=Waschmaschine, BF2C=Trockner</code>. ");
-    data += F("Die Namen erscheinen in Home Assistant und auf der Live-Seite.</p><table>");
+    data += F("Die Namen erscheinen in Home Assistant und auf der Live-Seite, dort gehen sie auch mit &#9998; zu &auml;ndern.</p><table>");
     data += F("<tr><td><label>Namen:</label></td><td>");
     data += F("<input name='ec3000Names' size='60' maxlength='600' value='"); { String names = settings->Get("ec3000Names", ""); names.replace("'", "&#39;"); data += names; } data += F("'></td></tr>");
     data += F("<tr><td></td><td><input type='checkbox' name='ec3000OnlyKnown' value='true'");
@@ -1418,7 +1449,7 @@ m_webserver.on("/setup", [this]() {
     m_webserver.sendContent(data); data = "";
 
     // -- Netzwerk (statisch) --
-    data += F("<form method='post' action='/save_net'>");
+    data += F("<form method='post' action='/save_net' data-tab='net'>");
     data += F("<div class='card' style='margin-bottom:12px'>");
     data += F("<h2>&#127760; Netzwerk (statisch)</h2>");
     data += F("<p class='info'>Wenn IP, Maske oder Gateway leer, wird DHCP verwendet.</p><table>");
@@ -1443,7 +1474,7 @@ m_webserver.on("/setup", [this]() {
     m_webserver.sendContent(data); data = "";
 
     // -- Interne Sensoren --
-    data += F("<form method='post' action='/save_sensors'>");
+    data += F("<form method='post' action='/save_sensors' data-tab='dev'"); data += Hw(HW_SENSORS); data += F(">");
     data += F("<div class='card' style='margin-bottom:12px'>");
     data += F("<h2>&#127909; Interne Sensoren</h2><table>");
     data += F("<tr><td><label>Sensoren:</label></td><td>");
@@ -1458,7 +1489,7 @@ m_webserver.on("/setup", [this]() {
     m_webserver.sendContent(data); data = "";
 
     // -- Ports & Serial Bridges --
-    data += F("<form method='post' action='/save_ports'>");
+    data += F("<form method='post' action='/save_ports' data-tab='net'>");
     data += F("<div class='card' style='margin-bottom:12px'>");
     data += F("<h2>&#128268; Ports &amp; Serial Bridges</h2><table>");
     data += F("<tr><td><label>Daten-Ports:</label></td><td>");
@@ -1482,7 +1513,7 @@ m_webserver.on("/setup", [this]() {
     m_webserver.sendContent(data); data = "";
 
     // -- RFM95 --
-    data += F("<form method='post' action='/save_rfm95'>");
+    data += F("<form method='post' action='/save_rfm95' data-tab='radio'"); data += Hw(HW_RFM95); data += F(">");
     data += F("<div class='card' style='margin-bottom:12px'>");
     data += F("<h2>&#128225; RFM95</h2><table><tr><td><label>RFM95:</label></td><td>");
     data += F("SF: <select name='SF95' style='width:70px'>");
@@ -1502,7 +1533,7 @@ m_webserver.on("/setup", [this]() {
     m_webserver.sendContent(data); data = "";
 
     // -- Radio #1 ... #5 --
-    data += F("<form method='post' action='/save_radios'>");
+    data += F("<form method='post' action='/save_radios' data-tab='radio'>");
     m_webserver.sendContent(data); data = "";
     for (byte radioNbr = 1; radioNbr <= 5; radioNbr++) {
       data += BuildRadioCard(settings, radioNbr);
@@ -1522,7 +1553,7 @@ m_webserver.on("/setup", [this]() {
     m_webserver.sendContent(data); data = "";
 
     // -- LGW-Betrieb --
-    data += F("<form method='post' action='/save_lgw'>");
+    data += F("<form method='post' action='/save_lgw' data-tab='radio'>");
     data += F("<div class='card' style='margin-bottom:12px'>");
     data += F("<h2>&#128268; LGW-Betrieb (RFM69 / LaCrosse)</h2>");
     data += F("<p class='info'>Diese Einstellungen entsprechen den FHEM-Attributen des LaCrosseGateway-Moduls.</p><table>");
@@ -1550,7 +1581,7 @@ m_webserver.on("/setup", [this]() {
     m_webserver.sendContent(data); data = "";
 
     // -- Sende-Verhalten --
-    data += F("<form method='post' action='/save_send'>");
+    data += F("<form method='post' action='/save_send' data-tab='radio'>");
     data += F("<div class='card' style='margin-bottom:12px'>");
     data += F("<h2>&#128228; Sende-Verhalten</h2><table>");
     data += F("<tr><td><label>SendMode:</label></td><td><select name='SendMode'>");
@@ -1569,7 +1600,7 @@ m_webserver.on("/setup", [this]() {
     m_webserver.sendContent(data); data = "";
 
     // -- Optionen --
-    data += F("<form method='post' action='/save_options'>");
+    data += F("<form method='post' action='/save_options' data-tab='exp'>");
     data += F("<div class='card' style='margin-bottom:12px'>");
     data += F("<h2>&#9881;&#65039; Optionen</h2><table><tr><td><label>Flags:</label></td><td>");
     data += F("<input name='UseWiFi' type='checkbox' value='true' "); data += settings->Get("UseWiFi", "true") == "true" ? "checked" : ""; data += F("> WiFi&nbsp;");
@@ -1583,7 +1614,7 @@ m_webserver.on("/setup", [this]() {
     m_webserver.sendContent(data); data = "";
 
     // -- Debug --
-    data += F("<form method='post' action='/save_options'>");
+    data += F("<form method='post' action='/save_options' data-tab='exp'>");
     data += F("<div class='card' style='margin-bottom:12px'>");
     data += F("<h2>&#128029; Debug</h2>");
     data += F("<table>");
@@ -1608,7 +1639,7 @@ m_webserver.on("/setup", [this]() {
     m_webserver.sendContent(data); data = "";
 
     // -- MCP23008 --
-    data += F("<form method='post' action='/save_mcp'>");
+    data += F("<form method='post' action='/save_mcp' data-tab='dev'"); data += Hw(HW_MCP); data += F(">");
     data += F("<div class='card' style='margin-bottom:12px'>");
     data += F("<h2>&#128268; MCP23008</h2><table><tr><td><label>IO-Ports:</label></td><td>");
     for (byte nbr = 0; nbr < 8; nbr++) {
@@ -1630,7 +1661,7 @@ m_webserver.on("/setup", [this]() {
     m_webserver.sendContent(data); data = "";
 
     // -- OLED --
-    data += F("<form method='post' action='/save_oled'>");
+    data += F("<form method='post' action='/save_oled' data-tab='dev'"); data += Hw(HW_OLED); data += F(">");
     data += F("<div class='card' style='margin-bottom:12px'>");
     data += F("<h2>&#128250; OLED-Display</h2><table>");
     data += F("<tr><td><label>OLED Start:</label></td><td>");
@@ -1647,7 +1678,7 @@ m_webserver.on("/setup", [this]() {
     m_webserver.sendContent(data); data = "";
 
     // -- Weitere Einstellungen --
-    data += F("<form method='post' action='/save_misc'>");
+    data += F("<form method='post' action='/save_misc' data-tab='exp'>");
     data += F("<div class='card' style='margin-bottom:12px'>");
     data += F("<h2>&#128196; Weitere Einstellungen</h2><table>");
     data += F("<tr><td><label>KV-Interval:</label></td><td>");
@@ -1663,6 +1694,7 @@ m_webserver.on("/setup", [this]() {
     data += F("</div></form>");
     m_webserver.sendContent(data); data = "";
 
+    m_webserver.sendContent(FPSTR(SETUP_TABS_JS));
     m_webserver.sendContent(GetBottom());
     m_webserver.sendContent("");
   delete settings;

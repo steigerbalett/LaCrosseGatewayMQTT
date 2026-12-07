@@ -1,5 +1,5 @@
 #define PROGNAME         "LaCrosseITPlusReader.Gateway"
-#define PROGVERS         "1.39.56b5"
+#define PROGVERS         "1.39.56b6"
 
 #define RFM1_SS          15
 #define RFM2_SS          2
@@ -1216,6 +1216,69 @@ static void HandleBatteryChange(ESP8266WebServer *server) {
     batteryChangeId = -1;
   }
   server->send(200, "application/json", batteryChangeId >= 0 ? F("{\"ok\":true}") : F("{\"ok\":false}"));
+}
+
+// G4: name list ("1A=Wohnzimmer, 2B=Keller") with the entry of id replaced, removed when name is empty
+static String ReplaceName(const String &names, unsigned long id, const String &idText, const String &name) {
+  String result;
+  int start = 0;
+  while (start < (int)names.length()) {
+    int end = EC3000Tracker::NextNameSeparator(names, start);
+    String entry = names.substring(start, end);
+    start = end + 1;
+    entry.trim();
+    if (entry.length() == 0) continue;
+    int eq = entry.indexOf('=');
+    String idStr = eq < 0 ? entry : entry.substring(0, eq);
+    idStr.trim();
+    char *rest;
+    unsigned long entryId = strtoul(idStr.c_str(), &rest, 16);
+    if (idStr.length() > 0 && *rest == '\0' && entryId == id) continue;
+    if (result.length() > 0) result += F(", ");
+    result += entry;
+  }
+  if (name.length() > 0) {
+    if (result.length() > 0) result += F(", ");
+    result += idText + "=" + name;
+  }
+  return result;
+}
+
+// POST /api/name?type=lacrosse|ec3000&id=1A&name=Wohnzimmer: rename from the Live page, without a restart
+static void HandleNameChange(ESP8266WebServer *server) {
+  String type = server->arg("type");
+  String id = server->arg("id");
+  id.trim();
+  id.toUpperCase();
+  String name = EC3000Tracker::CleanName(server->arg("name"));
+  if (name.length() > 30) name = name.substring(0, 30);
+  bool isLaCrosse = type == "lacrosse";
+  char *rest;
+  unsigned long value = strtoul(id.c_str(), &rest, 16);
+  bool ok = id.length() > 0 && *rest == '\0' &&
+            (isLaCrosse ? value < 64 : (type == "ec3000" && value > 0 && value <= 0xFFFF));
+  if (ok) {
+    Settings *s = new Settings();
+    s->Read(&logger);
+    if (isLaCrosse) {
+      lacrosseNamesSetting = ReplaceName(lacrosseNamesSetting, value, id, name);
+      s->Add("lacrosseNames", lacrosseNamesSetting);
+      laCrosseDiscovered[value / 32] &= ~(1UL << (value % 32));   // Home Assistant gets the new name with the next frame
+    } else {
+      String names = ReplaceName(s->Get("ec3000Names", ""), value, id, name);
+      s->Add("ec3000Names", names);
+      if (ec3000Tracker != nullptr) {
+        ec3000Tracker->SetNames(names, ec3000OnlyKnownSetting);
+        ec3000Tracker->ResetDiscovery();
+      } else {
+        ec3000NamesSetting = names;
+      }
+    }
+    s->Write();
+    delete s;
+    logger.println(String(F("Name of ")) + type + " " + id + F(" set to '") + name + "'");
+  }
+  server->send(200, "application/json", ok ? F("{\"ok\":true}") : F("{\"ok\":false}"));
 }
 
 static void RecordLaCrosse(const LaCrosse::Frame &frame, byte rawId, int rssi) {
@@ -2751,6 +2814,16 @@ void setup(void) {
 
     if (wifiConnected) {
       frontend->SetPassword(settings.Get("frontPass", ""));
+      {                                     // setup page hides cards of hardware that was not found
+        uint16_t hw = 0;
+        for (byte i = 0; i < 5; i++) if (rfms[i]->IsConnected()) hw |= 1 << (HW_RADIO1 + i);
+        for (byte i = 0; i < 5; i++) if (rfms[i]->IsConnected() && rfms[i]->GetRadioType() == RFMxx::RFM95W) hw |= 1 << HW_RFM95;
+        if (ownSensors.HasBMP180() || ownSensors.HasBMP280() || ownSensors.HasBME280() || ownSensors.HasBME680() ||
+            ownSensors.HasDHT22() || ownSensors.HasLM75() || ownSensors.HasSHT75() || ownSensors.HasBH1750()) hw |= 1 << HW_SENSORS;
+        if (digitalPorts.IsConnected()) hw |= 1 << HW_MCP;
+        if (display.IsConnected()) hw |= 1 << HW_OLED;
+        frontend->SetHardwareMask(hw);
+      }
       frontend->Begin(&stateManager, &logger);
       frontend->SetCommandCallback([](String command) {
         HandleCommandString(command);
@@ -2783,6 +2856,11 @@ void setup(void) {
       frontend->WebServer()->on("/api/lacrosse/battery", HTTP_POST, []() {
         if (frontend->IsAuthentified()) {
           HandleBatteryChange(frontend->WebServer());
+        }
+      });
+      frontend->WebServer()->on("/api/name", HTTP_POST, []() {
+        if (frontend->IsAuthentified()) {
+          HandleNameChange(frontend->WebServer());
         }
       });
 
