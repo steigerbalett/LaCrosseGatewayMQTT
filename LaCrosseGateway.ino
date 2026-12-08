@@ -1,5 +1,5 @@
 #define PROGNAME         "LaCrosseITPlusReader.Gateway"
-#define PROGVERS         "1.39.56"
+#define PROGVERS         "1.39.57b1"
 
 #define RFM1_SS          15
 #define RFM2_SS          2
@@ -1281,6 +1281,86 @@ static void HandleNameChange(ESP8266WebServer *server) {
   server->send(200, "application/json", ok ? F("{\"ok\":true}") : F("{\"ok\":false}"));
 }
 
+// -- Plausibility of LaCrosse frames ------------------------------------------------
+// The CRC-8 of a LaCrosse frame lets about 1 of 4096 noise frames through (header 9 and CRC by chance).
+// With a weak signal the radio receives noise all the time, so after some hours "sensors" with random
+// ID and values appear. A frame is only accepted when it fits the sensor's last accepted values or when
+// a second frame of the same radio ID with nearly the same values arrives within 3 minutes.
+// A real sensor sends every 4-10 s, so a new sensor is shown after its second frame.
+#define LACROSSE_CANDIDATES 8
+#define LACROSSE_CONFIRM_MS 180000UL      // second frame within 3 minutes
+#define LACROSSE_KNOWN_MS 900000UL        // last accepted frame not older than 15 minutes
+struct LaCrosseCandidate {
+  byte Key;                               // radio ID + 64 for the second channel (humidity 125), 0xFF = free
+  int16_t Temp10;
+  byte Humidity;
+  unsigned long Time;
+};
+LaCrosseCandidate laCrosseCandidates[LACROSSE_CANDIDATES];
+bool laCrosseCandidatesReady = false;
+unsigned long laCrosseRejected = 0;       // frames dropped by the plausibility check since the start
+
+static bool LaCrosseHumidityFits(byte a, byte b, byte maxDiff) {
+  bool aValue = a <= 99, bValue = b <= 99;
+  if (aValue != bValue) return false;
+  if (!aValue) return a == b;
+  return (a > b ? a - b : b - a) <= maxDiff;
+}
+
+// true: frame can be shown and published. false: kept as candidate and dropped for now.
+static bool ConfirmLaCrosseFrame(const LaCrosse::Frame &frame) {
+  if (!laCrosseCandidatesReady) {
+    for (byte i = 0; i < LACROSSE_CANDIDATES; i++) laCrosseCandidates[i].Key = 0xFF;
+    laCrosseCandidatesReady = true;
+  }
+  byte rawId = frame.ID;
+  bool secondChannel = frame.Humidity == 125;
+  byte key = rawId + (secondChannel ? 64 : 0);
+  int16_t temp10 = (int16_t)lroundf(frame.Temperature * 10);
+  unsigned long now = millis();
+
+  // 1. sensor already shown: the values must fit its last accepted frame
+  for (byte i = 0; i < MAX_LACROSSE_ENTRIES; i++) {
+    LaCrosseEntry *e = &laCrosseEntries[i];
+    if (e->Used && e->RawID == rawId && (e->Humidity == 125) == secondChannel && now - e->LastSeen < LACROSSE_KNOWN_MS) {
+      if (fabsf(frame.Temperature - e->Temperature) <= 3.0f && LaCrosseHumidityFits(frame.Humidity, e->Humidity, 10)) {
+        return true;
+      }
+      break;   // a jump: accepted only if the next frame confirms it
+    }
+  }
+
+  // 2. a candidate with nearly the same values confirms the frame
+  LaCrosseCandidate *slot = nullptr;
+  for (byte i = 0; i < LACROSSE_CANDIDATES; i++) {
+    LaCrosseCandidate *c = &laCrosseCandidates[i];
+    if (c->Key != key) continue;
+    if (now - c->Time <= LACROSSE_CONFIRM_MS && abs(temp10 - c->Temp10) <= 10 && LaCrosseHumidityFits(frame.Humidity, c->Humidity, 5)) {
+      c->Key = 0xFF;
+      return true;
+    }
+    slot = c;
+    break;
+  }
+
+  // 3. remember the frame (free slot, else the oldest) and drop it for now
+  for (byte i = 0; i < LACROSSE_CANDIDATES && slot == nullptr; i++) {
+    if (laCrosseCandidates[i].Key == 0xFF) slot = &laCrosseCandidates[i];
+  }
+  if (slot == nullptr) {
+    slot = &laCrosseCandidates[0];
+    for (byte i = 1; i < LACROSSE_CANDIDATES; i++) {
+      if (now - laCrosseCandidates[i].Time > now - slot->Time) slot = &laCrosseCandidates[i];
+    }
+  }
+  slot->Key = key;
+  slot->Temp10 = temp10;
+  slot->Humidity = frame.Humidity;
+  slot->Time = now;
+  laCrosseRejected++;
+  return false;
+}
+
 static void RecordLaCrosse(const LaCrosse::Frame &frame, byte rawId, int rssi) {
   // same ID, else a free slot, else the sensor not seen for the longest time
   LaCrosseEntry *slot = nullptr;
@@ -1701,6 +1781,36 @@ static void HandlePca301Command(const char *topic, const byte *payload, unsigned
 #endif
 
 // GET /api/data: state of the gateway, the EC3000 and the LaCrosse sensors as JSON
+// POST /api/lacrosse/remove?id=1A removes a sensor from the Live page and its Home Assistant device
+// (empty retained discovery configs). If the sensor is real, it comes back with its next frames.
+static void HandleLaCrosseRemove(ESP8266WebServer *server) {
+  String id = server->arg("id");
+  id.trim();
+  char *rest;
+  unsigned long value = strtoul(id.c_str(), &rest, 16);
+  bool ok = id.length() > 0 && *rest == '\0' && value < MAX_LACROSSE_SENSORS;
+  if (ok) {
+    for (byte i = 0; i < MAX_LACROSSE_ENTRIES; i++) {
+      if (laCrosseEntries[i].Used && laCrosseEntries[i].ID == value) laCrosseEntries[i].Used = false;
+    }
+    activeChannel[value / 8] &= ~(1 << (value % 8));
+    sensorRxTime[value] = 0;
+    laCrosseDiscovered[value / 32] &= ~(1UL << (value % 32));
+#ifdef USE_MQTT_Pubsub
+    if (mqttEnabled && client.connected()) {
+      String idStr = HexId(value);
+      static const char *const entities[][2] = {{"sensor", "temp"}, {"sensor", "hum"}, {"binary_sensor", "weakBat"}, {"binary_sensor", "newBat"}};
+      for (byte i = 0; i < 4; i++) {
+        String topic = String(HA_DISCOVERY_PREFIX) + "/" + entities[i][0] + "/lgw_lacrosse_" + idStr + "/" + entities[i][1] + "/config";
+        PublishStream(topic, "", true);
+      }
+    }
+#endif
+    logger.println(String(F("LaCrosse ")) + HexId(value) + F(" removed from the Live page"));
+  }
+  server->send(200, "application/json", ok ? F("{\"ok\":true}") : F("{\"ok\":false}"));
+}
+
 static void HandleApiData(ESP8266WebServer *server) {
   server->setContentLength(CONTENT_LENGTH_UNKNOWN);
   server->sendHeader("Cache-Control", "no-cache");
@@ -1713,11 +1823,11 @@ static void HandleApiData(ESP8266WebServer *server) {
 #endif
   snprintf_P(buf, sizeof(buf),
     PSTR("{\"version\":\"%s\",\"uptime\":%lu,\"wifiRssi\":%d,\"ip\":\"%s\",\"mqttEnabled\":%s,\"mqtt\":%s,"
-    "\"freeHeap\":%u,\"maxFreeBlock\":%u,\"resetReason\":\"%s\",\"framesPerMinute\":%u,\"ec3000\":["),
+    "\"freeHeap\":%u,\"maxFreeBlock\":%u,\"resetReason\":\"%s\",\"framesPerMinute\":%u,\"lacrosseRejected\":%lu,\"ec3000\":["),
     PROGVERS, millis() / 1000, WiFi.RSSI(), WiFi.localIP().toString().c_str(),
     mqttEnabled ? "true" : "false", mqttConnected ? "true" : "false",
     ESP.getFreeHeap(), ESP.getMaxFreeBlockSize(), ESP.getResetReason().c_str(),
-    (unsigned int)stateManager.GetFramesPerMinute());
+    (unsigned int)stateManager.GetFramesPerMinute(), laCrosseRejected);
   server->sendContent(buf);
 
   bool first = true;
@@ -1836,7 +1946,7 @@ bool HandleReceivedData(RFMxx *rfm) {
     if(LaCrosse::IsValidDataRate(rfm->GetDataRate())) {
       LaCrosse::Frame laCrosseFrame;
       LaCrosse::DecodeFrame(payload, &laCrosseFrame);
-      if(laCrosseFrame.IsValid) {
+      if(laCrosseFrame.IsValid && ConfirmLaCrosseFrame(laCrosseFrame)) {
         byte rawId = laCrosseFrame.ID;
         ApplyLaCrosseMap(laCrosseFrame);
         RecordLaCrosse(laCrosseFrame, rawId, rfm->GetPacketRSSI());
@@ -2856,6 +2966,11 @@ void setup(void) {
       frontend->WebServer()->on("/api/lacrosse/battery", HTTP_POST, []() {
         if (frontend->IsAuthentified()) {
           HandleBatteryChange(frontend->WebServer());
+        }
+      });
+      frontend->WebServer()->on("/api/lacrosse/remove", HTTP_POST, []() {
+        if (frontend->IsAuthentified()) {
+          HandleLaCrosseRemove(frontend->WebServer());
         }
       });
       frontend->WebServer()->on("/api/name", HTTP_POST, []() {

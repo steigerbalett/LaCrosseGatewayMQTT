@@ -108,6 +108,16 @@ void LaCrosse::DecodeFrame(byte *bytes, struct Frame *frame) {
   frame->WeakBatteryFlag = (bytes[3] & 0x80) >> 7;
 
   frame->Humidity = bytes[3] & 0b01111111;
+
+  // A CRC-8 lets 1 of 256 noise frames through. Values a real sensor cannot send are rejected here:
+  // each temperature digit is BCD (0-9, so -40.0 to 59.9 C) and the humidity is 0-99,
+  // 106 (no humidity sensor) or 125 (second channel of a TX25IT).
+  if (bcd[0] > 9 || bcd[1] > 9 || bcd[2] > 9) {
+    frame->IsValid = false;
+  }
+  if (frame->Humidity > 99 && frame->Humidity != 106 && frame->Humidity != 125) {
+    frame->IsValid = false;
+  }
 }
 
 
@@ -200,11 +210,11 @@ String LaCrosse::AnalyzeFrame(byte *data) {
     result += "]";
 
     // Check CRC
-    if (!frame.IsValid) {
+    if (frame.CRC != CalculateCRC(data)) {
       result += F(" CRC:WRONG");
     }
     else {
-      result += F(" CRC:OK");
+      result += frame.IsValid ? F(" CRC:OK") : F(" CRC:OK INVALID");
 
       // Start
       result += F(" S:");

@@ -65,12 +65,26 @@ Mit „Name statt ID im MQTT-Topic“ (Standard: aus) gehen benannte Sensoren an
 statt an `<topic>/<ID>/temp`; Leerzeichen, `/`, `+` und `#` im Namen werden zu `_`.
 
 **Batteriewechsel:** Ein LaCrosse-Sensor sucht sich mit neuen Batterien eine neue zufällige ID.
-Auf der Live-Seite gibt es hinter jedem Sensor den Button „Change Battery“. Danach wird eine neue ID,
+Auf der Live-Seite gibt es hinter jedem Sensor den Button „Batterie gewechselt“. Danach wird eine neue ID,
 die innerhalb von 5 Minuten auftaucht (oder höchstens 5 Minuten vorher zum ersten Mal empfangen wurde) und
 das Flag „neue Batterie“ meldet, auf die bisherige ID abgebildet. MQTT, Home Assistant und die Live-Seite
 sehen dann weiter die alte ID; die Live-Seite zeigt die Funk-ID in Klammern. Die Zuordnungen stehen im
 Setup unter „Batteriewechsel“ (`neue=alte`, z. B. `3C=1A`) und überstehen einen Neustart.
 FHEM bekommt weiterhin die echte Funk-ID.
+
+**Fehlerhafte Sensoren (Funkrauschen):** Die Prüfsumme (CRC-8) eines LaCrosse-Telegramms lässt etwa jedes
+4096. zufällige Rauschtelegramm durch. Bei schwachem Empfang entstehen so nach einigen Stunden „Sensoren“ mit
+zufälliger ID und unsinnigen Werten. Seit 1.39.57 gilt deshalb:
+- Telegramme mit Werten, die kein Sensor senden kann (Temperaturziffer über 9, also über 59,9 °C;
+  Feuchte über 99 außer 106/125), werden verworfen – wie schon bisher bei FHEM.
+- Ein Telegramm wird nur angezeigt und per MQTT gesendet, wenn es zu den letzten Werten des Sensors passt
+  (höchstens 3 °C / 10 % Unterschied) oder wenn innerhalb von 3 Minuten ein zweites Telegramm derselben ID mit
+  fast gleichen Werten kommt. Ein neuer Sensor erscheint also nach seinem zweiten Telegramm (nach etwa 4–10 s).
+- Die Live-Seite zeigt die Zahl der verworfenen Telegramme („LaCrosse verworfen“) und hat hinter jedem Sensor
+  den Button „Entfernen“: Er nimmt den Sensor aus der Liste und löscht ihn in Home Assistant. Ein echter Sensor
+  erscheint mit seinen nächsten Telegrammen wieder.
+
+FHEM bekommt weiterhin jedes gültige Telegramm sofort, ohne die Wiederholungsprüfung.
 
 ### EC3000 (Energy Count 3000)
 
@@ -119,7 +133,7 @@ sobald seit dem Start mindestens einmal Werte von ihr kamen. Die FHEM-Ausgabe (`
 Mit „MQTT-Discovery senden“ (Standard: an) legt Home Assistant jeden LaCrosse-Sensor automatisch als Gerät
 „LaCrosse &lt;ID&gt;“ (oder mit dem Namen aus dem Setup) an: Temperatur, Luftfeuchte (nur bei Sensoren mit Feuchte),
 Batterie schwach und als Diagnose „New battery“. Die Werte kommen aus den bisherigen Topics `<topic>/<ID>/...`,
-FHEM und vorhandene MQTT-Auswertungen ändern sich nicht. Ohne „Change Battery“ bekommt ein LaCrosse-Sensor nach jedem
+FHEM und vorhandene MQTT-Auswertungen ändern sich nicht. Ohne „Batterie gewechselt“ bekommt ein LaCrosse-Sensor nach jedem
 Batteriewechsel eine neue ID und damit ein neues Gerät in Home Assistant. Ein Gerät, das nicht mehr sendet,
 wird nach dreimal dem Sende-Intervall (mindestens 5 Minuten) „nicht verfügbar“ und kann in Home Assistant
 unter Einstellungen → Geräte gelöscht werden.

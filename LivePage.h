@@ -11,7 +11,7 @@ const char LIVE_PAGE_HTML[] PROGMEM = R"rawliteral(
 .lv-pill b{color:var(--txt);font-weight:500}
 .lv-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px;margin-bottom:12px}
 .lv-card{background:var(--card);border:1px solid var(--div);border-radius:8px;padding:12px}
-.lv-card.stale{opacity:.5}
+.lv-card.stale,tr.stale td{opacity:.5}
 .lv-top{display:flex;justify-content:space-between;align-items:flex-start;gap:6px}
 .lv-name{font-weight:500;font-size:15px}
 .lv-id{font-family:monospace;font-size:12px;color:var(--pri)}
@@ -54,11 +54,12 @@ function lvRen(t,id,b){var n=prompt('Name f\u00fcr '+id+' (leer = ohne Name):',b
  fetch('/api/name?type='+t+'&id='+id+'&name='+encodeURIComponent(n),{method:'POST'}).then(lvLoad);}
 function lvRenBtn(t,id,n){return " <button type='button' class='lv-ren' title='Namen \u00e4ndern' data-n=\""+lvEsc(n||'')+"\" onclick=\"lvRen('"+t+"','"+id+"',this)\">&#9998;</button>";}
 function lvBatGo(id){fetch('/api/lacrosse/battery?id='+id,{method:'POST'}).then(lvLoad);}
+function lvDel(id){if(confirm('Sensor '+id+' aus der Liste und aus Home Assistant entfernen? Ein echter Sensor erscheint mit seinen n\u00e4chsten Telegrammen wieder.'))fetch('/api/lacrosse/remove?id='+id,{method:'POST'}).then(lvLoad);}
 function lvPill(k,v){return "<div class='lv-pill'>"+k+": <b>"+v+"</b></div>";}
 function lvLoad(){fetch('/api/data',{cache:'no-store'}).then(function(r){return r.json();}).then(function(d){
  document.getElementById('lvSys').innerHTML=lvPill('Laufzeit',lvDur(d.uptime))+lvPill('WLAN',d.wifiRssi+' dBm')+
   lvPill('MQTT',d.mqttEnabled?(d.mqtt?'verbunden':'getrennt'):'aus')+lvPill('Heap',Math.round(d.freeHeap/1024)+' KB')+
-  lvPill('Frames/min',d.framesPerMinute)+lvPill('Reset',lvEsc(d.resetReason));
+  lvPill('Frames/min',d.framesPerMinute)+(d.lacrosseRejected?lvPill('LaCrosse verworfen',d.lacrosseRejected):'')+lvPill('Reset',lvEsc(d.resetReason));
  if(d.ec3000.length)document.getElementById('lvEc').innerHTML=d.ec3000.map(function(e){
   return "<div class='lv-card"+(e.age>120?" stale":"")+"'><div class='lv-top'><div><div class='lv-name' translate='no'>"+lvEsc(e.name||('EC3000 '+e.id))+lvRenBtn('ec3000',e.id,e.name)+
   "</div><div class='lv-id' translate='no'>ID "+e.id+" &middot; RFM"+e.rfm+"</div></div><span class='badge "+(e.on?"ok":"warn")+"'>"+(e.on?"an":"aus")+
@@ -67,9 +68,9 @@ function lvLoad(){fetch('/api/data',{cache:'no-store'}).then(function(r){return 
   "<div class='lv-spark'>"+lvSpark(e.history)+"</div><div class='lv-stats'><div><span>Verbrauch</span>"+e.energy.toFixed(3)+" kWh</div>"+
   "<div><span>An-Zeit</span>"+lvDur(e.onSeconds)+"</div><div><span>RSSI</span>"+e.rssi+" dBm</div></div></div>";}).join('');
  if(d.lacrosse.length)document.getElementById('lvLc').innerHTML="<div style='overflow-x:auto'><table><thead><tr><th>Sensor</th><th>Temperatur</th><th>Feuchte</th><th>Batterie</th><th>RSSI</th><th>Zuletzt</th><th></th></tr></thead><tbody>"+
-  d.lacrosse.map(function(l){return "<tr><td><span translate='no'>"+(l.name?lvEsc(l.name)+" <span class='info'>"+l.id+"</span>":l.id)+(l.rawId!=l.id?" <span class='info'>(Funk "+l.rawId+")</span>":"")+"</span>"+lvRenBtn('lacrosse',l.id,l.name)+
+  d.lacrosse.map(function(l){return "<tr"+(l.age>600?" class='stale'":"")+"><td><span translate='no'>"+(l.name?lvEsc(l.name)+" <span class='info'>"+l.id+"</span>":l.id)+(l.rawId!=l.id?" <span class='info'>(Funk "+l.rawId+")</span>":"")+"</span>"+lvRenBtn('lacrosse',l.id,l.name)+
   "</td><td data-label='Temperatur' translate='no'>"+l.temperature.toFixed(1)+" &deg;C</td><td data-label='Feuchte' translate='no'>"+(l.humidity>0&&l.humidity<=100?l.humidity+" %":"&ndash;")+
-  "</td><td data-label='Batterie' class='"+(l.weakBattery?"batt-weak":"batt-ok")+"'>"+(l.weakBattery?"schwach":"ok")+(l.newBattery?" (neu)":"")+"</td><td data-label='RSSI' translate='no'>"+l.rssi+" dBm</td><td data-label='Zuletzt'>"+lvAge(l.age)+"</td><td>"+lvBat(d.batteryChange,l.id)+"</td></tr>";}).join('')+"</tbody></table></div>";
+  "</td><td data-label='Batterie' class='"+(l.weakBattery?"batt-weak":"batt-ok")+"'>"+(l.weakBattery?"schwach":"ok")+(l.newBattery?" (neu)":"")+"</td><td data-label='RSSI' translate='no'>"+l.rssi+" dBm</td><td data-label='Zuletzt'>"+lvAge(l.age)+"</td><td>"+lvBat(d.batteryChange,l.id)+" <button type='button' title='Aus der Liste und aus Home Assistant entfernen' onclick=\"lvDel('"+l.id+"')\">Entfernen</button></td></tr>";}).join('')+"</tbody></table></div>";
 }).catch(function(){document.getElementById('lvSys').innerHTML=lvPill('Verbindung','getrennt');});}
 lvLoad();setInterval(lvLoad,5000);
 </script>
