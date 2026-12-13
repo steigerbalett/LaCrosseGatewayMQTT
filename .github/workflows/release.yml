@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read   # write only for the jobs that create releases
 
 jobs:
   update-version:
@@ -26,6 +26,7 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
           ref: ${{ github.ref_name }}
           fetch-depth: 0
+          persist-credentials: true # zizmor: ignore[artipacked] this job pushes version.txt
 
       - name: Version aus .ino extrahieren
         id: extract
@@ -37,8 +38,10 @@ jobs:
 
       - name: version.txt aktualisieren
         run: |
-          echo "${{ steps.extract.outputs.version }}" > version.txt
-          echo "version.txt wurde auf ${{ steps.extract.outputs.version }} gesetzt"
+          echo "${STEPS_EXTRACT_OUTPUTS_VERSION}" > version.txt
+          echo "version.txt wurde auf ${STEPS_EXTRACT_OUTPUTS_VERSION} gesetzt"
+        env:
+          STEPS_EXTRACT_OUTPUTS_VERSION: ${{ steps.extract.outputs.version }}
 
       - name: Prüfen ob version.txt geändert wurde
         id: check_changes
@@ -87,6 +90,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Verify – kein veralteter Code mehr im Repository
         run: |
@@ -107,7 +111,7 @@ jobs:
           python-version: '3.11'
 
       - name: Cache PlatformIO packages
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 # zizmor: ignore[cache-poisoning] only pushes of this repository write the cache
         with:
           path: |
             ~/.platformio/.cache
@@ -150,6 +154,8 @@ jobs:
     name: Create Draft Release (dev)
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     # Nur bei Commits auf dev (nicht bei Tags, nicht bei main)
     if: github.ref == 'refs/heads/dev'
     env:
@@ -160,6 +166,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Version lesen
         id: ver
@@ -250,6 +257,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Prüfen
         id: check
@@ -268,6 +276,8 @@ jobs:
     name: Create GitHub Release (main tag)
     needs: [build, check-main]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     # Tag-Push UND der Commit, auf den der Tag zeigt, muss auf main liegen
     if: needs.check-main.outputs.on_main == 'true'
     env:
@@ -278,6 +288,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Download all artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
