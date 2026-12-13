@@ -154,8 +154,9 @@ const char on_log[] PROGMEM =
 "  function sendCommand() {"
 "    var cmd = document.getElementById('commandText').value;"
 "    var request = new XMLHttpRequest();"
-"    request.open('GET', 'command?cmd=' + encodeURIComponent(cmd), true);"
-"    request.send();"
+"    request.open('POST', 'command', true);"
+"    request.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded');"
+"    request.send('cmd=' + encodeURIComponent(cmd));"
 "  };"
 "  function clearList(what) {"
 "    document.getElementById(what + 'Div').innerHTML = '';"
@@ -517,7 +518,9 @@ String WebFrontend::GetNavigation() {
   result += F("<a href='help'>&#10067; Hilfe</a>");
   if (m_password.length() > 0)
     result += F("<a href='login?DISCONNECT=YES'>&#128274; Abmelden</a>");
-  result += F("<a href='reset' style='color:var(--err)' onclick=\"return confirm('Gateway jetzt neu starten? Es ist dann etwa 30 Sekunden nicht erreichbar.')\">&#128260; Neustart</a>");
+  // restart only by POST (a link or picture on a foreign web page can not restart the gateway)
+  result += F("<a href='reset' style='color:var(--err)' onclick=\"if(confirm('Gateway jetzt neu starten? Es ist dann etwa 30 Sekunden nicht erreichbar.')){"
+              "var f=document.createElement('form');f.method='post';f.action='reset';document.body.appendChild(f);f.submit();}return false;\">&#128260; Neustart</a>");
   result += F("</nav>");
   return result;
 }
@@ -667,11 +670,23 @@ void WebFrontend::Begin(StateManager *stateManager, Logger *logger) {
     }
   });
 
-  m_webserver.on("/reset", [this]() {
+  // Changes only by POST: a GET can come from a link or a picture on any web page, without an Origin header,
+  // and without a frontend password nothing else would stop it (CSRF). A foreign POST carries an Origin
+  // header and is refused by IsAuthentified().
+  m_webserver.on("/reset", HTTP_GET, [this]() {
+    if (IsAuthentified()) {
+      m_webserver.send(200, "text/html", String(F("<html lang='de'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<link rel='stylesheet' href='/lgw.css'></head><body style='padding:16px'><form method='post' action='/reset'>"
+        "<p>Gateway jetzt neu starten? Es ist dann etwa 30 Sekunden nicht erreichbar.</p>"
+        "<button type='submit'>&#128260; Neustart</button> <a href='/'>Abbrechen</a></form></body></html>")));
+    }
+  });
+
+  m_webserver.on("/reset", HTTP_POST, [this]() {
     if (IsAuthentified()) { m_webserver.send(200, "text/html", GetRedirectToRoot()); delay(1000); ESP.restart(); }
   });
 
-  m_webserver.on("/command", [this]() {
+  m_webserver.on("/command", HTTP_POST, [this]() {
     if (IsAuthentified() && m_commandCallback != nullptr) {
       String command = m_webserver.arg("cmd");
       m_logger->println(String(F("Command from frontend: '")) + command + F("'"));
