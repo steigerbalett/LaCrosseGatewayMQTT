@@ -316,6 +316,17 @@ jobs:
           echo "$LOG" >> $GITHUB_OUTPUT
           echo "EOF" >> $GITHUB_OUTPUT
 
+      # Buchstaben nach der Versionsnummer (v1.39.57b1, -beta1, -rc1) = Vorabversion:
+      # die Firmware-Seite zeigt sie nur mit "Beta-Versionen anzeigen"
+      - name: Beta-Tag?
+        id: pre
+        run: |
+          if [[ "${GITHUB_REF_NAME}" =~ ^v[0-9]+(\.[0-9]+)*[-._]?[A-Za-z] ]]; then
+            echo "prerelease=true" >> $GITHUB_OUTPUT
+          else
+            echo "prerelease=false" >> $GITHUB_OUTPUT
+          fi
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
@@ -350,6 +361,6 @@ jobs:
             ${{ steps.changelog.outputs.CHANGELOG }}
           files: release-assets/*.bin
           draft: false
-          prerelease: ${{ contains(github.ref_name, '-beta') || contains(github.ref_name, '-rc') }}
+          prerelease: ${{ steps.pre.outputs.prerelease }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

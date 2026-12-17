@@ -554,7 +554,10 @@ String WebFrontend::GetDisplayName() {
   return result;
 }
 
-void WebFrontend::Handle() { m_webserver.handleClient(); }
+void WebFrontend::Handle() {
+  m_webserver.handleClient();
+  OTAUpdate::HandleGitHub();   // install from GitHub: one piece per loop pass
+}
 
 
 String WebFrontend::SavePartial(std::initializer_list<String> keys) {
@@ -835,6 +838,30 @@ void WebFrontend::Begin(StateManager *stateManager, Logger *logger) {
 
     m_webserver.on("/ota", [this]() {
     if (!IsAuthentified()) return;
+
+    // Install from GitHub: the page sends only tag, file name and the SHA-256 digest GitHub states
+    String task = m_webserver.arg("task");
+    if (task == "download") {
+      if (m_webserver.method() != HTTP_POST) {
+        m_webserver.send(405, "application/json", F("{\"ok\":false,\"message\":\"POST\"}"));
+        return;
+      }
+      String error = OTAUpdate::StartGitHub(m_webserver.arg("tag"), m_webserver.arg("file"), m_webserver.arg("sha256"));
+      if (error.length() == 0) {
+        m_logger->println(String(F("GitHub-Update gestartet: ")) + m_webserver.arg("tag") + " " + m_webserver.arg("file"));
+        m_webserver.send(200, "application/json", F("{\"ok\":true}"));
+      } else {
+        error.replace("\"", "'");
+        m_webserver.send(400, "application/json", String(F("{\"ok\":false,\"message\":\"")) + error + F("\"}"));
+      }
+      return;
+    }
+    if (task == "downloadstatus") {
+      m_webserver.sendHeader(F("Cache-Control"), F("no-store"));
+      m_webserver.send(200, "application/json", OTAUpdate::GitHubStatusJson());
+      return;
+    }
+
     String result; result += GetTop("Firmware"); result += GetNavigation();
     result += F("<div class='card' style='margin-bottom:12px'>");
     result += F("<p><a href='/update'><button type='button'>&#128190; Firmware-Datei hochladen</button></a></p>");
@@ -842,62 +869,161 @@ void WebFrontend::Begin(StateManager *stateManager, Logger *logger) {
     result += F("<tr><td>Installierte Version:</td><td><span class='badge ok'>V");
     result += m_stateManager->GetVersion();
     result += F("</span></td></tr>");
+    result += F("<tr><td>Release-Datei f&uuml;r dieses Board:</td><td><code>");
+    result += OTAUpdate::DefaultAssetName();
+    result += F("</code></td></tr>");
     result += FirmwareInfo::BuildRows();
     result += F("</table></div>");
 
     result += F("<div class='card' style='margin-bottom:12px'>");
     result += F("<h2>&#128190; Verf&uuml;gbare Releases</h2>");
-    result += F("<p class='info'>Lade eine .bin-Datei herunter und installiere sie &uuml;ber <a href='/update'>Firmware-Datei hochladen</a>.</p>");
-    result += F("<script>"
-      "function loadReleases(){"
-        "var out=document.getElementById('relDiv');"
-        "out.innerHTML='<p class=\"info\">Lade Releases von GitHub...</p>';"
-        "fetch('https://api.github.com/repos/steigerbalett/LaCrosseGatewayMQTT/releases?per_page=20')"
-        ".then(function(r){return r.json();})"
-        ".then(function(data){"
-          "if(!data||data.length===0){out.innerHTML='<p>Keine Releases gefunden.</p>';return;}"
-          "function relTime(r){return Date.parse(r.published_at||r.created_at||'')||0;}"
-          "data.sort(function(a,b){return relTime(b)-relTime(a);});"
-          "var html='<table><thead><tr>"
-            "<th style=\"padding:4px 10px\">Version</th>"
-            "<th style=\"padding:4px 10px\">Typ</th>"
-            "<th style=\"padding:4px 10px\">Datum &#9660;</th>"
-            "<th style=\"padding:4px 10px\">Download</th>"
-          "</tr></thead><tbody>';"
-          "data.forEach(function(rel){"
-            "var badge=rel.prerelease"
-              "?'<span class=\"badge warn\">Vorab</span>'"
-              ":'<span class=\"badge ok\">Stabil</span>';"
-            "var date=(rel.published_at||rel.created_at||'').substring(0,10);"
-            "var assets=rel.assets.filter(function(a){return a.name.endsWith('.bin');});"
-            "var links='';"
-            "if(assets.length===0){links='<span class=\"info\">keine .bin</span>';}"
-            "else{assets.forEach(function(a){"
-              "links+='<a href=\"'+a.browser_download_url+'\" target=\"_blank\">"
-                "&#11015; '+a.name+'</a> ';"
-            "});}"
-            "html+='<tr>"
-              "<td style=\"padding:4px 10px\">'+rel.tag_name+'</td>"
-              "<td style=\"padding:4px 10px\">'+badge+'</td>"
-              "<td style=\"padding:4px 10px\">'+date+'</td>"
-              "<td style=\"padding:4px 10px\">'+links+'</td>"
-            "</tr>';"
-          "});"
-          "html+='</tbody></table>';"
-          "out.innerHTML=html;"
-        "})"
-        ".catch(function(e){"
-          "out.innerHTML='<p style=\"color:red\">Fehler beim Laden: '+e+'</p>';"
-        "});"
-      "}"
-      "window.addEventListener('DOMContentLoaded',loadReleases);"
-    "</script>");
+    result += F("<p class='info'>&#11015; l&auml;dt die .bin-Datei herunter (Installation &uuml;ber <a href='/update'>Firmware-Datei hochladen</a>). "
+                "&#11014; Per OTA installieren / Downgrade: das Gateway l&auml;dt die Datei selbst von GitHub, pr&uuml;ft die SHA-256-Pr&uuml;fsumme "
+                "und startet danach neu.</p>");
+    result += F("<p><label><input type='checkbox' id='showBetas'> Beta-Versionen anzeigen</label></p>");
+    result += F("<div id='otaState' style='display:none'><p id='otaText' class='info'></p>"
+                "<div class='progress-bar-bg'><div id='otaBar' class='progress-bar' style='width:0%'>0%</div></div></div>");
+    result += F("<script>var LGW_CURRENT='");
+    result += m_stateManager->GetVersion();
+    result += F("',LGW_FILE='");
+    result += OTAUpdate::DefaultAssetName();
+    result += F("';</script>");
+    // the page is sent in pieces: the script alone is several KB
+    m_webserver.setContentLength(CONTENT_LENGTH_UNKNOWN);
+    m_webserver.send(200, "text/html", "");
+    m_webserver.sendContent(result);
+    result = String();
+    m_webserver.sendContent(F(R"JS(<script>
+// relDiv follows the script: start once the page is complete
+window.addEventListener('DOMContentLoaded',function(){
+var API='https://api.github.com/repos/steigerbalett/LaCrosseGatewayMQTT/releases?per_page=30';
+var TAG=/^v[0-9A-Za-z._-]{1,39}$/;
+// 1.39.57 < 1.39.58b1 < 1.39.58: letters after the numbers (b1, -beta2, -rc1) mark a pre-release
+function parseVer(v){
+  v=String(v||'').trim().replace(/^[vV]/,'');
+  var m=/^(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:[-._]?([A-Za-z]+)[-._]?(\d*))?/.exec(v)||[];
+  var r=1000,s=(m[4]||'').toLowerCase();
+  if(s){r={dev:100,alpha:200,a:200,beta:300,b:300,rc:400}[s]||0;r+=parseInt(m[5],10)||0;}
+  return [parseInt(m[1],10)||0,parseInt(m[2],10)||0,parseInt(m[3],10)||0,r];
+}
+function cmpVer(a,b){var x=parseVer(a),y=parseVer(b);for(var i=0;i<4;i++){if(x[i]!==y[i])return x[i]<y[i]?-1:1;}return 0;}
+function isBeta(r){return r.prerelease||parseVer(r.tag_name)[3]<1000;}
+function el(tag,text,attrs){var e=document.createElement(tag);if(text!==undefined)e.textContent=text;for(var k in(attrs||{}))e.setAttribute(k,attrs[k]);return e;}
+var out=document.getElementById('relDiv'),betas=document.getElementById('showBetas');
+var stored=null;try{stored=localStorage.getItem('lgw_show_betas');}catch(e){}
+// default: betas are shown when the gateway runs a beta
+betas.checked=(stored===null)?parseVer(LGW_CURRENT)[3]<1000:(stored==='1');
+betas.addEventListener('change',function(){try{localStorage.setItem('lgw_show_betas',betas.checked?'1':'0');}catch(e){}load();});
+function setState(text,pct,err){
+  document.getElementById('otaState').style.display='block';
+  var t=document.getElementById('otaText');t.textContent=text;t.style.color=err?'var(--err)':'';
+  var b=document.getElementById('otaBar');
+  if(pct===null){b.parentNode.style.display='none';}else{b.parentNode.style.display='block';b.style.width=Math.max(2,pct)+'%';b.textContent=pct+'%';}
+}
+function waitRestart(n){
+  setState('Gateway startet neu ... ('+n+' s)',100);
+  if(n<=0){location.href='/ota';return;}
+  setTimeout(function(){
+    if(n%3){waitRestart(n-1);return;}
+    fetch('/ota?task=downloadstatus',{cache:'no-store'}).then(function(r){return r.json();}).then(function(d){
+      if(d.state==='done'){waitRestart(n-1);}else{location.href='/ota';}
+    }).catch(function(){waitRestart(n-1);});
+  },1000);
+}
+function poll(){
+  fetch('/ota?task=downloadstatus',{cache:'no-store'}).then(function(r){return r.json();}).then(function(d){
+    var pct=d.total>0?Math.floor(d.done*100/d.total):0;
+    if(d.state==='pending'){setState(d.message,0);setTimeout(poll,1000);}
+    else if(d.state==='downloading'){setState('Lade '+d.file+' ('+d.tag+'): '+Math.round(d.done/1024)+' von '+Math.round(d.total/1024)+' KB',pct);setTimeout(poll,1000);}
+    else if(d.state==='done'){setState(d.message,100);setTimeout(function(){waitRestart(30);},2000);}
+    else if(d.state==='failed'){setState('Update fehlgeschlagen: '+d.message,null,true);lock(false);}
+    else{setState('Kein Update aktiv',null);lock(false);}
+  }).catch(function(){setTimeout(poll,2000);});
+}
+function lock(on){Array.prototype.forEach.call(document.querySelectorAll('.otaBtn'),function(b){b.disabled=on;});}
+function install(rel,asset,cmp){
+  var what=cmp>0?'Downgrade auf '+rel.tag_name+' (\u00e4lter als '+LGW_CURRENT+')?':rel.tag_name+' per OTA installieren?';
+  if(asset.name!==LGW_FILE)what+='\n\nAchtung: '+asset.name+' ist nicht die Datei f\u00fcr dieses Board ('+LGW_FILE+').';
+  if(!confirm(what+'\n\nDatei: '+asset.name+'\nDas Gateway startet nach dem Update neu.'))return;
+  lock(true);
+  setState('Starte Download ...',0);
+  var body=new URLSearchParams();body.append('tag',rel.tag_name);body.append('file',asset.name);body.append('sha256',asset.digest||'');
+  fetch('/ota?task=download',{method:'POST',body:body}).then(function(r){return r.json();}).then(function(d){
+    if(d.ok){poll();}else{setState('Nicht m\u00f6glich: '+d.message,null,true);lock(false);}
+  }).catch(function(e){setState('Gateway nicht erreichbar: '+e,null,true);lock(false);});
+}
+function load(){
+  out.textContent='Lade Releases von GitHub ...';
+  fetch(API,{headers:{'Accept':'application/vnd.github+json'}}).then(function(r){
+    if(!r.ok)throw new Error(r.status===403?'GitHub-Abfragelimit erreicht, sp\u00e4ter erneut versuchen':'HTTP '+r.status);
+    return r.json();
+  }).then(function(list){
+    function relTime(r){return Date.parse(r.published_at||r.created_at||'')||0;}
+    list=list.filter(function(r){return !r.draft&&TAG.test(r.tag_name)&&(betas.checked||!isBeta(r));});
+    list.sort(function(a,b){return relTime(b)-relTime(a);});
+    out.textContent='';
+    if(!list.length){out.textContent='Keine Releases gefunden.';return;}
+    var newestStable=list.find(function(r){return !isBeta(r);});
+    var t=el('table'),th=el('thead'),h=el('tr');
+    ['Version','Typ','Datum \u25bc','Status','Download','Installieren'].forEach(function(x){h.appendChild(el('th',x,{style:'padding:4px 10px'}));});
+    th.appendChild(h);t.appendChild(th);
+    var tb=el('tbody');
+    list.forEach(function(rel){
+      var cmp=cmpVer(LGW_CURRENT,rel.tag_name),beta=isBeta(rel);
+      var bins=(rel.assets||[]).filter(function(a){return /\.bin$/.test(a.name);});
+      var tr=el('tr'),td;
+      td=el('td',undefined,{style:'padding:4px 10px'});td.appendChild(el('a',rel.tag_name,{href:rel.html_url,target:'_blank',rel:'noopener'}));tr.appendChild(td);
+      td=el('td',undefined,{style:'padding:4px 10px'});
+      td.appendChild(el('span',beta?'Beta':(rel===newestStable?'Aktuell':'Stabil'),{'class':'badge '+(beta?'warn':'ok')}));tr.appendChild(td);
+      tr.appendChild(el('td',(rel.published_at||rel.created_at||'').substring(0,10),{style:'padding:4px 10px'}));
+      tr.appendChild(el('td',cmp<0?'neuer':cmp>0?'\u00e4lter':'installiert',{style:'padding:4px 10px'}));
+      td=el('td',undefined,{style:'padding:4px 10px'});
+      if(!bins.length){td.appendChild(el('span','keine .bin',{'class':'info'}));}
+      bins.forEach(function(a){td.appendChild(el('a','\u2b07 '+a.name,{href:a.browser_download_url,target:'_blank',rel:'noopener'}));td.appendChild(el('br'));});
+      tr.appendChild(td);
+      td=el('td',undefined,{style:'padding:4px 10px'});
+      var asset=bins.find(function(a){return a.name===LGW_FILE;});
+      if(cmp===0){td.textContent='\u2013';}
+      else if(!bins.length){td.textContent='\u2013';}
+      else{
+        var sel=null;
+        if(!asset||bins.length>1){
+          sel=el('select');
+          bins.forEach(function(a){var o=el('option',a.name,{value:a.name});if(a.name===LGW_FILE)o.selected=true;sel.appendChild(o);});
+          if(asset){sel.style.display='none';}
+        }
+        var b=el('button',cmp<0?'\u2b06 Per OTA installieren':'\u2b07 Downgrade',{type:'button','class':'otaBtn'});
+        b.addEventListener('click',function(){
+          var name=sel?sel.value:asset.name,a=bins.find(function(x){return x.name===name;});
+          if(!a.digest){alert('GitHub nennt f\u00fcr '+a.name+' keine SHA-256-Pr\u00fcfsumme. Bitte herunterladen und \u00fcber \"Firmware-Datei hochladen\" installieren.');return;}
+          install(rel,a,cmp);
+        });
+        if(sel)td.appendChild(sel);
+        td.appendChild(b);
+      }
+      tr.appendChild(td);
+      tb.appendChild(tr);
+    });
+    t.appendChild(tb);out.appendChild(t);
+  }).catch(function(e){
+    out.textContent='';
+    out.appendChild(el('p','GitHub ist von diesem Browser aus nicht erreichbar ('+e.message+'). Die .bin-Datei kann auch von github.com geladen und \u00fcber \"Firmware-Datei hochladen\" installiert werden.',{style:'color:var(--err)'}));
+  });
+}
+load();
+// an update that is still running (page reloaded)
+fetch('/ota?task=downloadstatus',{cache:'no-store'}).then(function(r){return r.json();}).then(function(d){
+  if(d.state==='pending'||d.state==='downloading'||d.state==='done'){lock(true);poll();}
+}).catch(function(){});
+});
+</script>)JS"));
     result += F("<div id='relDiv'><p class='info'>Bitte warten...</p></div></div>");
     result += F("<div class='card' style='margin-bottom:12px'>");
     result += F("<h2>&#128190; Firmware manuell flashen</h2>");
     result += F("<p class='info'>Heruntergeladene .bin-Datei direkt flashen: <a href='/update'>&#8594; Firmware-Datei hochladen</a></p></div>");
     result += GetBottom();
-    m_webserver.send(200, "text/html", result);
+    m_webserver.sendContent(result);
+    m_webserver.sendContent("");
   });
 
 // -- /save ---------------------------------------------------------------
