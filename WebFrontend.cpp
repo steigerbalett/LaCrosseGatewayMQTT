@@ -959,7 +959,9 @@ function load(){
     return r.json();
   }).then(function(list){
     function relTime(r){return Date.parse(r.published_at||r.created_at||'')||0;}
-    list=list.filter(function(r){return !r.draft&&TAG.test(r.tag_name)&&(betas.checked||!isBeta(r));});
+    function hasBin(r){return (r.assets||[]).some(function(a){return /\.bin$/.test(a.name);});}
+    // betas only with firmware files (a pre-release without .bin can neither be downloaded nor installed)
+    list=list.filter(function(r){return !r.draft&&TAG.test(r.tag_name)&&(!isBeta(r)||(betas.checked&&hasBin(r)));});
     list.sort(function(a,b){return relTime(b)-relTime(a);});
     out.textContent='';
     if(!list.length){out.textContent='Keine Releases gefunden.';return;}
