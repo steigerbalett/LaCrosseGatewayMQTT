@@ -1,5 +1,5 @@
 #define PROGNAME         "LaCrosseITPlusReader.Gateway"
-#define PROGVERS         "1.39.57b3"
+#define PROGVERS         "1.39.57b4"
 
 #define RFM1_SS          15
 #define RFM2_SS          2
@@ -334,6 +334,7 @@ bool mqttEnabled = false;
 EC3000Tracker *ec3000Tracker = nullptr;
 String ec3000NamesSetting;
 uint32_t laCrosseDiscovered[2] = {0, 0};   // LaCrosse IDs 0-63: Home Assistant discovery sent in this MQTT connection
+uint32_t laCrosseDiscovered2[2] = {0, 0};  // the same for the entity of the second channel (temp2)
 String lacrosseNamesSetting;               // "1A=Wohnzimmer, 2B=Keller", parsed on demand
 bool lacrosseNameTopics = false;           // MQTT topics <topic>/<name>/... instead of <topic>/<ID>/... for named sensors
 
@@ -395,6 +396,7 @@ void reconnectMqtt() {
       if (ec3000Tracker != nullptr) ec3000Tracker->ResetDiscovery();
       ResetPca301Discovery();
       memset(laCrosseDiscovered, 0, sizeof(laCrosseDiscovered));
+      memset(laCrosseDiscovered2, 0, sizeof(laCrosseDiscovered2));
       // Subscribe
       client.subscribe("esp32/output");
       // PCA301 switching: <topic>/PCA301/<ID>/set ON|OFF
@@ -1021,6 +1023,7 @@ char activeChannel[ACTIVE_CH_LEN] = {0};
 char activeChannelStr[2 + 2 * ACTIVE_CH_LEN + 1]; //leading '0x' - ...data... - tailing \0 byte
 char *activeChannelStrPtr;
 unsigned long sensorRxTime[MAX_LACROSSE_SENSORS] = {0};
+unsigned long sensorRxTime2[MAX_LACROSSE_SENSORS] = {0};   // second channel of 2-channel sensors
 
 //MQTT data buffer
 char bufData[30];
@@ -1046,8 +1049,14 @@ struct LaCrosseEntry {
   unsigned long LastSeen;
   byte RawID;                              // ID from the radio, differs from ID after a battery change
   unsigned long FirstSeen;
+  // second channel of a 2-channel sensor (TX25-IT: frames with humidity 125 under the same ID)
+  bool HasChannel1;                        // Temperature/Humidity hold a frame of the first channel
+  bool HasChannel2;
+  float Temperature2;
+  unsigned long LastSeen2;
 };
 #define MAX_LACROSSE_ENTRIES 16
+#define LACROSSE_HUMIDITY_CHANNEL2 125
 LaCrosseEntry laCrosseEntries[MAX_LACROSSE_ENTRIES] = {};
 
 // Name of a LaCrosse ID from the setting lacrosseNames ("1A=Wohnzimmer, 2B=Keller"), empty if none
@@ -1314,7 +1323,7 @@ static bool ConfirmLaCrosseFrame(const LaCrosse::Frame &frame) {
     laCrosseCandidatesReady = true;
   }
   byte rawId = frame.ID;
-  bool secondChannel = frame.Humidity == 125;
+  bool secondChannel = frame.Humidity == LACROSSE_HUMIDITY_CHANNEL2;
   byte key = rawId + (secondChannel ? 64 : 0);
   int16_t temp10 = (int16_t)lroundf(frame.Temperature * 10);
   unsigned long now = millis();
@@ -1322,7 +1331,13 @@ static bool ConfirmLaCrosseFrame(const LaCrosse::Frame &frame) {
   // 1. sensor already shown: the values must fit its last accepted frame
   for (byte i = 0; i < MAX_LACROSSE_ENTRIES; i++) {
     LaCrosseEntry *e = &laCrosseEntries[i];
-    if (e->Used && e->RawID == rawId && (e->Humidity == 125) == secondChannel && now - e->LastSeen < LACROSSE_KNOWN_MS) {
+    if (!e->Used || e->RawID != rawId) continue;
+    if (secondChannel) {
+      if (e->HasChannel2 && now - e->LastSeen2 < LACROSSE_KNOWN_MS) {
+        if (fabsf(frame.Temperature - e->Temperature2) <= 3.0f) return true;
+        break;   // a jump: accepted only if the next frame confirms it
+      }
+    } else if (e->HasChannel1 && now - e->LastSeen < LACROSSE_KNOWN_MS) {
       if (fabsf(frame.Temperature - e->Temperature) <= 3.0f && LaCrosseHumidityFits(frame.Humidity, e->Humidity, 10)) {
         return true;
       }
@@ -1378,11 +1393,23 @@ static void RecordLaCrosse(const LaCrosse::Frame &frame, byte rawId, int rssi) {
   }
   if (!slot->Used || slot->ID != frame.ID) {
     slot->FirstSeen = millis();
+    slot->HasChannel1 = false;
+    slot->HasChannel2 = false;
+    slot->Temperature = 0;
+    slot->Humidity = 0;
   }
   slot->Used = true;
   slot->ID = frame.ID;
-  slot->Temperature = frame.Temperature;
-  slot->Humidity = frame.Humidity;
+  if (frame.Humidity == LACROSSE_HUMIDITY_CHANNEL2) {
+    // second channel: own temperature, the values of the first channel stay
+    slot->HasChannel2 = true;
+    slot->Temperature2 = frame.Temperature;
+    slot->LastSeen2 = millis();
+  } else {
+    slot->HasChannel1 = true;
+    slot->Temperature = frame.Temperature;
+    slot->Humidity = frame.Humidity;
+  }
   slot->NewBattery = frame.NewBatteryFlag;
   slot->WeakBattery = frame.WeakBatteryFlag;
   slot->RSSI = rssi;
@@ -1403,6 +1430,8 @@ static void PublishValue(const String &topic, const String &value) {
 // Runs for every received frame, independent of the analyze mode (<n>z).
 // Topics and payloads are the same as before:
 //   <topic>/<ID>/newBat, /temp, /hum, /weakBat, /timeStamp, <topic>/lacrosse_ids, <topic>/lacrosse_newid
+// Second channel of a 2-channel sensor (TX25-IT, humidity 125): <topic>/<ID>/temp2 (+ newBat, weakBat,
+// timeStamp), with its own publish interval; temp and hum are not overwritten by it.
 static void PublishLaCrosseMqtt(const LaCrosse::Frame &frame) {
   if (!mqttEnabled) {
     return;
@@ -1422,11 +1451,13 @@ static void PublishLaCrosseMqtt(const LaCrosse::Frame &frame) {
     sensorId = MAX_LACROSSE_SENSORS - 1;
   }
 
-  // publish if the sensor was not published within the interval or is received for the first time
+  // publish if the sensor (channel) was not published within the interval or is received for the first time
+  bool secondChannel = frame.Humidity == LACROSSE_HUMIDITY_CHANNEL2;
+  unsigned long *rxTime = secondChannel ? &sensorRxTime2[sensorId] : &sensorRxTime[sensorId];
   bool publishData = false;
-  if (client.connected() && ((timeNow - sensorRxTime[sensorId]) > (secBetweenPublish * 1000) || sensorRxTime[sensorId] == 0)) {
+  if (client.connected() && ((timeNow - *rxTime) > (secBetweenPublish * 1000) || *rxTime == 0)) {
     publishData = true;
-    sensorRxTime[sensorId] = timeNow;
+    *rxTime = timeNow;
   }
   else if (!client.connected()) {
     logger.println(F("MQTT unconnected - skip to publish!"));
@@ -1448,9 +1479,10 @@ static void PublishLaCrosseMqtt(const LaCrosse::Frame &frame) {
     return;
   }
 
-  if (haDiscovery && !(laCrosseDiscovered[sensorId / 32] & (1UL << (sensorId % 32)))) {
+  uint32_t *discovered = secondChannel ? laCrosseDiscovered2 : laCrosseDiscovered;
+  if (haDiscovery && !(discovered[sensorId / 32] & (1UL << (sensorId % 32)))) {
     PublishLaCrosseDiscovery(frame);
-    laCrosseDiscovered[sensorId / 32] |= 1UL << (sensorId % 32);
+    discovered[sensorId / 32] |= 1UL << (sensorId % 32);
   }
 
   String id = String(frame.ID, HEX);
@@ -1468,8 +1500,12 @@ static void PublishLaCrosseMqtt(const LaCrosse::Frame &frame) {
 
   String topicBase = mqttTopicBaseGW + "/" + LaCrosseTopicId(frame.ID);
   PublishValue(topicBase + "/newBat", String(frame.NewBatteryFlag, DEC));
-  PublishValue(topicBase + "/temp", String(frame.Temperature));
-  PublishValue(topicBase + "/hum", String(frame.Humidity));
+  if (secondChannel) {
+    PublishValue(topicBase + "/temp2", String(frame.Temperature));
+  } else {
+    PublishValue(topicBase + "/temp", String(frame.Temperature));
+    PublishValue(topicBase + "/hum", String(frame.Humidity));
+  }
   PublishValue(topicBase + "/weakBat", String(frame.WeakBatteryFlag, DEC));
   PublishValue(topicBase + "/timeStamp", timeNowLocal);
 }
@@ -1645,13 +1681,20 @@ static void PublishLaCrosseDiscoveryEntity(const String &idStr, const String &to
 }
 
 // Home Assistant MQTT discovery for one LaCrosse sensor (retained, once per MQTT connection).
-// Humidity only for sensors that send it (106 = no humidity sensor).
+// Humidity only for sensors that send it (106 = no humidity sensor). A frame of the second channel
+// (humidity 125) only adds the entity "Temperature 2" to the same device.
 static void PublishLaCrosseDiscovery(const LaCrosse::Frame &frame) {
   String idStr = HexId(frame.ID);
   String topicId = LaCrosseTopicId(frame.ID);
   String deviceName = LaCrosseName(frame.ID);
   if (deviceName.length() == 0) {
     deviceName = "LaCrosse " + idStr;
+  }
+  if (frame.Humidity == LACROSSE_HUMIDITY_CHANNEL2) {
+    PublishLaCrosseDiscoveryEntity(idStr, topicId, deviceName, "sensor", "temp2", "Temperature 2",
+      F("\"unit_of_measurement\":\"\u00b0C\",\"device_class\":\"temperature\",\"state_class\":\"measurement\","));
+    logger.println(String(F("Home Assistant discovery sent for LaCrosse ")) + idStr + F(" channel 2"));
+    return;
   }
   PublishLaCrosseDiscoveryEntity(idStr, topicId, deviceName, "sensor", "temp", "Temperature",
     F("\"unit_of_measurement\":\"\u00b0C\",\"device_class\":\"temperature\",\"state_class\":\"measurement\","));
@@ -1795,12 +1838,14 @@ static void HandleLaCrosseRemove(ESP8266WebServer *server) {
     }
     activeChannel[value / 8] &= ~(1 << (value % 8));
     sensorRxTime[value] = 0;
+    sensorRxTime2[value] = 0;
     laCrosseDiscovered[value / 32] &= ~(1UL << (value % 32));
+    laCrosseDiscovered2[value / 32] &= ~(1UL << (value % 32));
 #ifdef USE_MQTT_Pubsub
     if (mqttEnabled && client.connected()) {
       String idStr = HexId(value);
-      static const char *const entities[][2] = {{"sensor", "temp"}, {"sensor", "hum"}, {"binary_sensor", "weakBat"}, {"binary_sensor", "newBat"}};
-      for (byte i = 0; i < 4; i++) {
+      static const char *const entities[][2] = {{"sensor", "temp"}, {"sensor", "temp2"}, {"sensor", "hum"}, {"binary_sensor", "weakBat"}, {"binary_sensor", "newBat"}};
+      for (byte i = 0; i < 5; i++) {
         String topic = String(HA_DISCOVERY_PREFIX) + "/" + entities[i][0] + "/lgw_lacrosse_" + idStr + "/" + entities[i][1] + "/config";
         PublishStream(topic, "", true);
       }
@@ -1867,8 +1912,11 @@ static void HandleApiData(ESP8266WebServer *server) {
       continue;
     }
     snprintf_P(buf, sizeof(buf),
-      PSTR("%s{\"id\":\"%02X\",\"rawId\":\"%02X\",\"name\":\"%s\",\"temperature\":%.1f,\"humidity\":%u,\"newBattery\":%s,\"weakBattery\":%s,\"rssi\":%d,\"age\":%lu}"),
-      first ? "" : ",", e->ID, e->RawID, LaCrosseName(e->ID).c_str(), e->Temperature, (unsigned int)e->Humidity,
+      PSTR("%s{\"id\":\"%02X\",\"rawId\":\"%02X\",\"name\":\"%s\",\"hasTemperature\":%s,\"temperature\":%.1f,\"humidity\":%u,"
+      "\"hasTemperature2\":%s,\"temperature2\":%.1f,\"age2\":%lu,\"newBattery\":%s,\"weakBattery\":%s,\"rssi\":%d,\"age\":%lu}"),
+      first ? "" : ",", e->ID, e->RawID, LaCrosseName(e->ID).c_str(), e->HasChannel1 ? "true" : "false", e->Temperature,
+      (unsigned int)e->Humidity, e->HasChannel2 ? "true" : "false", e->HasChannel2 ? e->Temperature2 : 0.0f,
+      e->HasChannel2 ? (millis() - e->LastSeen2) / 1000 : 0UL,
       e->NewBattery ? "true" : "false", e->WeakBattery ? "true" : "false", e->RSSI, (millis() - e->LastSeen) / 1000);
     first = false;
     server->sendContent(buf);

@@ -152,7 +152,7 @@ String LaCrosse::BuildFhemDataString(struct Frame *frame) {
     pBuf += ' ';
   }
   else if (frame->Humidity == 125 || frame->Humidity == 253) {
-    pBuf += 2 | frame->NewBatteryFlag ? 130 : 2;
+    pBuf += frame->NewBatteryFlag ? 130 : 2;   // was "2 | flag ? 130 : 2" = always 130 (new battery)
     pBuf += ' ';
   }
   else {

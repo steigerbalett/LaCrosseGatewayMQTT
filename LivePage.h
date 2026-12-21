@@ -11,7 +11,7 @@ const char LIVE_PAGE_HTML[] PROGMEM = R"rawliteral(
 .lv-pill b{color:var(--txt);font-weight:500}
 .lv-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px;margin-bottom:12px}
 .lv-card{background:var(--card);border:1px solid var(--div);border-radius:8px;padding:12px}
-.lv-card.stale,tr.stale td{opacity:.5}
+.lv-card.stale,tr.stale td,td.stale{opacity:.5}
 .lv-top{display:flex;justify-content:space-between;align-items:flex-start;gap:6px}
 .lv-name{font-weight:500;font-size:15px}
 .lv-id{font-family:monospace;font-size:12px;color:var(--pri)}
@@ -67,9 +67,14 @@ function lvLoad(){fetch('/api/data',{cache:'no-store'}).then(function(r){return 
   "<div class='info'>max. "+e.maxPower.toFixed(1)+" W &middot; verworfen "+e.rejected+"</div>"+
   "<div class='lv-spark'>"+lvSpark(e.history)+"</div><div class='lv-stats'><div><span>Verbrauch</span>"+e.energy.toFixed(3)+" kWh</div>"+
   "<div><span>An-Zeit</span>"+lvDur(e.onSeconds)+"</div><div><span>RSSI</span>"+e.rssi+" dBm</div></div></div>";}).join('');
- if(d.lacrosse.length)document.getElementById('lvLc').innerHTML="<div style='overflow-x:auto'><table><thead><tr><th>Sensor</th><th>Temperatur</th><th>Feuchte</th><th>Batterie</th><th>RSSI</th><th>Zuletzt</th><th></th></tr></thead><tbody>"+
+ // column Temp2 only when a 2-channel sensor (TX25-IT) was received
+ var lvT2=d.lacrosse.some(function(l){return l.hasTemperature2;});
+ function lvTemp(has,t){return has?t.toFixed(1)+" &deg;C":"&ndash;";}
+ if(d.lacrosse.length)document.getElementById('lvLc').innerHTML="<div style='overflow-x:auto'><table><thead><tr><th>Sensor</th><th>Temperatur</th>"+(lvT2?"<th>Temp2</th>":"")+"<th>Feuchte</th><th>Batterie</th><th>RSSI</th><th>Zuletzt</th><th></th></tr></thead><tbody>"+
   d.lacrosse.map(function(l){return "<tr"+(l.age>600?" class='stale'":"")+"><td><span translate='no'>"+(l.name?lvEsc(l.name)+" <span class='info'>"+l.id+"</span>":l.id)+(l.rawId!=l.id?" <span class='info'>(Funk "+l.rawId+")</span>":"")+"</span>"+lvRenBtn('lacrosse',l.id,l.name)+
-  "</td><td data-label='Temperatur' translate='no'>"+l.temperature.toFixed(1)+" &deg;C</td><td data-label='Feuchte' translate='no'>"+(l.humidity>0&&l.humidity<=100?l.humidity+" %":"&ndash;")+
+  "</td><td data-label='Temperatur' translate='no'>"+lvTemp(l.hasTemperature!==false,l.temperature)+"</td>"+
+  (lvT2?"<td data-label='Temp2' translate='no'"+(l.hasTemperature2&&l.age2>600?" class='stale'":"")+">"+lvTemp(l.hasTemperature2,l.temperature2)+"</td>":"")+
+  "<td data-label='Feuchte' translate='no'>"+(l.hasTemperature!==false&&l.humidity>0&&l.humidity<=100?l.humidity+" %":"&ndash;")+
   "</td><td data-label='Batterie' class='"+(l.weakBattery?"batt-weak":"batt-ok")+"'>"+(l.weakBattery?"schwach":"ok")+(l.newBattery?" (neu)":"")+"</td><td data-label='RSSI' translate='no'>"+l.rssi+" dBm</td><td data-label='Zuletzt'>"+lvAge(l.age)+"</td><td>"+lvBat(d.batteryChange,l.id)+" <button type='button' title='Aus der Liste und aus Home Assistant entfernen' onclick=\"lvDel('"+l.id+"')\">Entfernen</button></td></tr>";}).join('')+"</tbody></table></div>";
 }).catch(function(){document.getElementById('lvSys').innerHTML=lvPill('Verbindung','getrennt');});}
 lvLoad();setInterval(lvLoad,5000);
