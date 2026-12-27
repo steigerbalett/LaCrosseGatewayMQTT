@@ -335,10 +335,14 @@ jobs:
       - name: Generate Changelog
         id: changelog
         run: |
-          PREV_TAG=$(git tag --sort=-version:refname \
-            | grep -v "^${GITHUB_REF_NAME}$" \
-            | grep -v "^dev-" \
-            | head -n1)
+          TAGS=$(git tag --sort=-version:refname \
+            | grep -v -x -F "${GITHUB_REF_NAME}" \
+            | grep -v "^dev-" || true)
+          # volles Release: alle Änderungen seit dem letzten vollen Release, nicht nur seit der letzten Beta
+          if [[ "${GITHUB_REF_NAME}" =~ ^v[0-9]+(\.[0-9]+)*$ ]]; then
+            TAGS=$(echo "$TAGS" | grep -E '^v[0-9]+(\.[0-9]+)*$' || true)
+          fi
+          PREV_TAG=$(echo "$TAGS" | head -n1)
           if [ -z "$PREV_TAG" ]; then
             LOG=$(git log --pretty=format:"- %s (%h)" | head -30)
           else
